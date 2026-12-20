@@ -176,11 +176,16 @@ func (s *Server) initUpgrade(o Options) error {
 	if o.Hot {
 		path := filepath.Join(s.eng.Store().StateDir(), "session.token")
 		b, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		if err = json.Unmarshal(b, &s.sessions); err != nil {
-			return err
+		// Discard partial or malformed handoffs and require a fresh login.
+		var restored map[string]time.Time
+		if json.Unmarshal(b, &restored) == nil && restored != nil {
+			s.sessions = restored
 		}
 		return os.Remove(path)
 	}
@@ -198,6 +203,9 @@ func (s *Server) SaveSessions() error {
 	defer os.Remove(f.Name())
 	defer f.Close()
 	if err = json.NewEncoder(f).Encode(s.sessions); err != nil {
+		return err
+	}
+	if err = f.Sync(); err != nil {
 		return err
 	}
 	if err = f.Close(); err != nil {

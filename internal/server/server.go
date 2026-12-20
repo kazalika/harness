@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -148,6 +149,7 @@ func New(opts Options) (*Server, error) {
 	s.handler = s.buildRoutes()
 	s.httpSrv = &http.Server{
 		Handler:           s.handler,
+		BaseContext:       func(net.Listener) context.Context { return s.bgCtx },
 		ReadHeaderTimeout: 10 * time.Second,
 		// WriteTimeout is intentionally 0 so long-lived SSE streams and MCP ask_user calls do not drop.
 	}
@@ -282,6 +284,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		_ = s.ipv6Ln.Close()
 	}
 	err := s.httpSrv.Shutdown(ctx)
+	// A client can still be sending a request body after all turns have drained.
+	// Close its socket before exec so a slow request cannot strand a stopped daemon.
+	if errors.Is(err, context.DeadlineExceeded) {
+		log.Print("HTTP shutdown timed out, closing remaining connections")
+		err = s.httpSrv.Close()
+	}
 	done := make(chan struct{})
 	go func() {
 		s.wg.Wait()

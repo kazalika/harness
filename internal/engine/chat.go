@@ -868,7 +868,7 @@ func (e *Engine) drainCuratorWakeups(chatID string, rt *chatRuntime) {
 			prompt := "[Уведомление Harness о запущенных командах]\n" + string(data)
 			_, err = e.runChatTurnLocked(e.lifetime, rt, chatID, prompt, false)
 		}
-		if err != nil && e.lifetime.Err() == nil {
+		if err != nil && err != ErrDraining && e.lifetime.Err() == nil {
 			if _, writeErr := e.store.AppendChatEvent(chatID, "turn_failed", "assistant", map[string]string{"error": err.Error()}); writeErr != nil {
 				log.Printf("curator %s: %v", chatID, writeErr)
 			}

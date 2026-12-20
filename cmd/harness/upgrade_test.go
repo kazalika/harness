@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -47,6 +50,18 @@ func TestHotExec(t *testing.T) {
 	var a, b server.UpgradeStatus
 	if _, err := c.doJSON(ctx, "GET", status, nil, &a); err != nil {
 		t.Fatal(err)
+	}
+	// Hold a request mid-body past the graceful HTTP shutdown deadline.
+	addr := strings.TrimPrefix(c.baseURL, "http://")
+	slow, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slow.Close()
+	slow.SetDeadline(time.Now().Add(12 * time.Second))
+	fmt.Fprintf(slow, "POST /api/system/profile-set HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: 32\r\nExpect: 100-continue\r\n\r\n", addr, c.authToken)
+	if line, err := bufio.NewReader(slow).ReadString('\n'); err != nil || !strings.Contains(line, "100 Continue") {
+		t.Fatal(line, err)
 	}
 	if out, err := exec.CommandContext(ctx, bin, "--home", home, "upgrade", "--from-disk").CombinedOutput(); err != nil || !strings.Contains(string(out), a.Build) {
 		t.Fatal(string(out), err)
