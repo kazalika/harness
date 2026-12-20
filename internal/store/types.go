@@ -56,24 +56,27 @@ type Event struct {
 
 // ChatRecord stores metadata for a Single Chat in state/chats/<chat_id>/chat.json.
 type ChatRecord struct {
-	ID                  string    `json:"id"`
-	Title               string    `json:"title"`
-	Pinned              bool      `json:"pinned"`
-	CreatedAt           time.Time `json:"created_at"`
-	UpdatedAt           time.Time `json:"updated_at"`
-	Cwd                 string    `json:"cwd"`
-	Backend             string    `json:"backend"`
-	Model               string    `json:"model"`
-	Effort              string    `json:"effort,omitempty"`
-	Tier                string    `json:"tier,omitempty"`
-	PersonaID           string    `json:"persona_id,omitempty"`
-	Skills              []string  `json:"skills,omitempty"`
-	Autonomy            string    `json:"autonomy,omitempty"`
-	ProviderSessionID   string    `json:"provider_session_id,omitempty"`
-	LastProviderBackend string    `json:"last_provider_backend,omitempty"`
-	TurnCount           int       `json:"turn_count"`
-	TotalToolCalls      int       `json:"total_tool_calls"`
-	PromotedRunIDs      []string  `json:"promoted_run_ids,omitempty"`
+	ID        string    `json:"id"`
+	Title     string    `json:"title"`
+	Pinned    bool      `json:"pinned"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+
+	ContextPaths        []string `json:"context_paths,omitempty"`
+	FocusFiles          []string `json:"focus_files,omitempty"`
+	Cwd                 string   `json:"cwd"`
+	Backend             string   `json:"backend"`
+	Model               string   `json:"model"`
+	Effort              string   `json:"effort,omitempty"`
+	Tier                string   `json:"tier,omitempty"`
+	PersonaID           string   `json:"persona_id,omitempty"`
+	Skills              []string `json:"skills,omitempty"`
+	Autonomy            string   `json:"autonomy,omitempty"`
+	ProviderSessionID   string   `json:"provider_session_id,omitempty"`
+	LastProviderBackend string   `json:"last_provider_backend,omitempty"`
+	TurnCount           int      `json:"turn_count"`
+	TotalToolCalls      int      `json:"total_tool_calls"`
+	PromotedRunIDs      []string `json:"promoted_run_ids,omitempty"`
 }
 
 // AgentStateSnapshot persists per-agent runtime state in run.json for hibernation and crash recovery.
@@ -134,14 +137,17 @@ type RunMetrics struct {
 
 // RunRecord stores metadata and state for a Team Run in state/runs/<run_id>/run.json.
 type RunRecord struct {
-	ID                   string                        `json:"id"`
-	TeamID               string                        `json:"team_id"`
-	TeamName             string                        `json:"team_name,omitempty"`
-	EntryAgentID         string                        `json:"entry_agent_id"`
-	Goal                 string                        `json:"goal"`
-	OrchestratedByChat   bool                          `json:"orchestrated_by_chat,omitempty"`
-	SourceChatID         string                        `json:"source_chat_id,omitempty"`
-	ProfileSet           string                        `json:"profile_set,omitempty"`
+	ID                 string `json:"id"`
+	TeamID             string `json:"team_id"`
+	TeamName           string `json:"team_name,omitempty"`
+	EntryAgentID       string `json:"entry_agent_id"`
+	Goal               string `json:"goal"`
+	OrchestratedByChat bool   `json:"orchestrated_by_chat,omitempty"`
+	SourceChatID       string `json:"source_chat_id,omitempty"`
+	ProfileSet         string `json:"profile_set,omitempty"`
+
+	ContextPaths         []string                      `json:"context_paths,omitempty"`
+	FocusFiles           []string                      `json:"focus_files,omitempty"`
 	Cwd                  string                        `json:"cwd"`
 	Unattended           bool                          `json:"unattended"`
 	Autonomy             string                        `json:"autonomy"`

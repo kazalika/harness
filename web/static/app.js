@@ -1,3 +1,4 @@
+import {contextField, contextPaths, workspacePaths} from './views/context.js';
 import {roleMetrics} from './views/metrics.js';
 import {saveDrafts, restoreDrafts, draftTarget, submitted} from './views/drafts.js';
 import {attachFeed, follow, isFollowing, scheduleFeed} from './views/stream.js';
@@ -576,6 +577,7 @@ function openPromoteModal() {
             <label for="promote-cwd">Рабочая папка (Cwd)</label>
             <input id="promote-cwd" name="cwd" type="text" class="mono-input" value="${escapeHTML(c.cwd || '')}">
           </div>
+        ${contextField('promote', c)}
           <div class="builder">${builder(state.catalog.teams[0])}</div>
         </div>
         <label class="interrupt-label">
@@ -589,6 +591,7 @@ function openPromoteModal() {
       </div>
     </form>
   `;
+  restoreDrafts(state.activeChat?.id, state.activeRun?.id);
   modal.classList.remove('hidden');
 }
 
@@ -626,6 +629,7 @@ function renderCreateRunForm() {
           <label for="run-cwd">Рабочая папка (Cwd)</label>
           <input id="run-cwd" name="cwd" type="text" class="mono-input" placeholder="Оставьте пустым для ~/HarnessWorkspaces/YYYY-MM-DD-...">
         </div>
+        ${contextField('run')}
 
         <div class="form-grid" style="grid-template-columns: 1fr 1fr;">
           <div class="form-group">
@@ -918,6 +922,7 @@ function renderTeamRoomView() {
         <span ${state.roomMetrics?"":"hidden"}><strong>${Number(r.metrics?.total_tokens || 0).toLocaleString('ru-RU')}</strong> токенов</span>
       </div></div>
     </div>
+    ${workspacePaths(r)}
     </header>
     ${state.roomMetrics ? roleMetrics(r,state.runEvents,id) : ""}
     <div class="run-cockpit ${mode} ${state.artWide?"wide":""}">
@@ -1090,6 +1095,21 @@ function bindDelegatedEvents() {
           renderMainStage();
         }
         break;
+      case 'edit-context': {
+        const modal = document.getElementById('modal-root');
+        const c = state.activeChat;
+        modal.innerHTML = `<form id="form-context" class="modal-card" data-chat="${escapeHTML(c.id)}">
+          <h3>Контекст чата</h3>
+          <div class="modal-body">${contextField('edit', c)}</div>
+          <div class="modal-actions">
+            <button type="button" class="btn" data-action="close-modal">Отмена</button>
+            <button class="btn btn-primary" type="submit">Сохранить</button>
+          </div></form>`;
+        restoreDrafts(c.id, state.activeRun?.id);
+        modal.classList.remove('hidden');
+        modal.querySelector('textarea').focus();
+        break;
+      }
       case 'open-promote-modal':
         openPromoteModal();
         break;
@@ -1522,7 +1542,27 @@ function bindDelegatedEvents() {
     if (!form || !form.id) return;
     e.preventDefault();
 
+    if (form.id === 'form-context') {
+      const id = form.dataset.chat;
+      const clear = submitted(form.elements.context_paths);
+      try {
+        const chat = await api(`/api/chats/${encodeURIComponent(id)}/context`, {
+          method: 'POST', body: {context_paths: contextPaths(new FormData(form))},
+        });
+        clear();
+        form.closest('#modal-root')?.classList.add('hidden');
+        if (state.activeChatId === id) {
+          state.activeChat = chat;
+          renderMainStage();
+        }
+      } catch (err) {
+        toast(`Ошибка контекста: ${err.message}`);
+      }
+      return;
+    }
+
     if (form.id === 'form-create-chat') {
+      const clearPaths = submitted(form.elements.context_paths);
       const fd = new FormData(form);
       const skills = Array.from(form.querySelectorAll('input[name="chat-skill"]:checked')).map((el) => el.value);
       const clear = submitted(form.querySelector('#chat-initial-prompt'));
@@ -1533,6 +1573,7 @@ function bindDelegatedEvents() {
         effort: String(fd.get('effort') || ''),
         persona_id: String(fd.get('persona_id') || ''),
         autonomy: String(fd.get('autonomy') || ''),
+        context_paths: contextPaths(fd),
         cwd: String(fd.get('cwd') || '').trim(),
         skills,
       };
@@ -1543,6 +1584,7 @@ function bindDelegatedEvents() {
             method:'POST',body:{text:initialPrompt},
           });
         }
+        clearPaths();
         clear();
         await loadChatsList();
         await selectChat(created.id);
@@ -1595,6 +1637,7 @@ function bindDelegatedEvents() {
     }
     if (form.id === 'form-promote-chat') {
       if (!state.activeChat) return;
+      const clearPaths = submitted(form.elements.context_paths);
       const fd = new FormData(form);
       const unattended = form.querySelector('input[name="unattended"]')?.checked || false;
       try {
@@ -1604,11 +1647,13 @@ function bindDelegatedEvents() {
             member_overrides: overrides(form),
             team_id: String(fd.get('team_id') || ''),
             goal: String(fd.get('goal') || ''),
+            context_paths: contextPaths(fd),
             cwd: String(fd.get('cwd') || ''),
             autonomy: String(fd.get('autonomy') || ''),
             unattended,
           },
         });
+        clearPaths();
         document.getElementById('modal-root')?.classList.add('hidden');
         toast(`Чат передан команде (${runRec.id})`);
         state.tab = 'runs';
@@ -1621,6 +1666,7 @@ function bindDelegatedEvents() {
     }
 
     if (form.id === 'form-create-run') {
+      const clearPaths = submitted(form.elements.context_paths);
       const fd = new FormData(form);
       const maxTurnsVal = Number(fd.get('max_total_turns') || 0);
       const unattendedChecked = document.getElementById('run-unattended')?.checked;
@@ -1628,6 +1674,7 @@ function bindDelegatedEvents() {
         member_overrides: overrides(form),
         team_id: String(fd.get('team_id') || ''),
         goal: String(fd.get('goal') || '').trim(),
+        context_paths: contextPaths(fd),
         cwd: String(fd.get('cwd') || '').trim(),
         autonomy: String(fd.get('autonomy') || ''),
         max_wall_time: String(fd.get('max_wall_time') || '').trim(),
@@ -1639,6 +1686,7 @@ function bindDelegatedEvents() {
       try {
         const clear = submitted(form.querySelector('#run-goal'));
         const runRec = await api('/api/runs', { method: 'POST', body });
+        clearPaths();
         clear();
         await loadRunsList();
         await selectRun(runRec.id);

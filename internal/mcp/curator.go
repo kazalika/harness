@@ -33,7 +33,7 @@ func curatorTools(chat bool) []toolDefinition {
 		return tools
 	}
 	add("run_start", "Start a team asynchronously in the chat workspace unless cwd is supplied. End your turn immediately after launching teams.", rw, map[string]any{
-		"team_id": str, "goal": str, "cwd": str, "autonomy": str, "unattended": boolean, "max_wall_time": str, "max_total_turns": map[string]any{"type": "integer", "minimum": 1},
+		"team_id": str, "goal": str, "context_paths": map[string]any{"type": "array", "items": str}, "cwd": str, "autonomy": str, "unattended": boolean, "max_wall_time": str, "max_total_turns": map[string]any{"type": "integer", "minimum": 1},
 	}, "team_id", "goal")
 	add("run_list", "List recent runs, optionally filtered by source chat and status.", ro, map[string]any{"only_mine": boolean, "status": str, "limit": number(20, 100)})
 	add("run_inspect", "Inspect run state, artifacts, open questions, approvals and recent events.", ro, map[string]any{"run_id": str, "tail_events": number(12, 30)}, "run_id")

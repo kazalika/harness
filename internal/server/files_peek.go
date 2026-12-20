@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -23,7 +24,7 @@ func privatePath(path string) bool {
 		case ".pem", ".key", ".p12", ".pfx", ".keystore":
 			return true
 		}
-		if strings.HasPrefix(name, ".env.") || strings.HasPrefix(name, "id_rsa") || strings.HasPrefix(name, "id_ed25519") {
+		if strings.HasPrefix(name, ".env") || strings.HasPrefix(name, "id_rsa") || strings.HasPrefix(name, "id_ed25519") {
 			return true
 		}
 	}
@@ -69,20 +70,21 @@ func (s *Server) handleFilePeek(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var cwd string
+	var paths, files []string
 	if chat != "" {
 		rec, err := s.eng.Store().GetChat(chat)
 		if err != nil {
 			writeJSONError(w, 404, "chat not found")
 			return
 		}
-		cwd = rec.Cwd
+		cwd, paths, files = rec.Cwd, rec.ContextPaths, rec.FocusFiles
 	} else {
 		rec, err := s.eng.Store().GetRun(run)
 		if err != nil {
 			writeJSONError(w, 404, "run not found")
 			return
 		}
-		cwd = rec.Cwd
+		cwd, paths, files = rec.Cwd, rec.ContextPaths, rec.FocusFiles
 	}
 	if !filepath.IsAbs(cwd) {
 		writeJSONError(w, 400, "invalid workspace")
@@ -98,7 +100,27 @@ func (s *Server) handleFilePeek(w http.ResponseWriter, r *http.Request) {
 		path = filepath.Join(cwd, path)
 	}
 	path = filepath.Clean(path)
-	if (!localPath(cwd, path) && !localPath(root, path)) || privatePath(path) {
+	// Additional roots are canonical at registration. Never follow a
+	// replacement symlink to redefine the boundary of an existing grant.
+	allowed := func(real string) bool {
+		if (localPath(cwd, path) || localPath(root, path)) && localPath(root, real) {
+			return true
+		}
+		for _, base := range paths {
+			if !filepath.IsAbs(base) {
+				continue
+			}
+			if slices.Contains(files, base) {
+				if path == base && real == base {
+					return true
+				}
+			} else if localPath(base, path) && localPath(base, real) {
+				return true
+			}
+		}
+		return false
+	}
+	if privatePath(path) || (!localPath(cwd, path) && !allowed(path)) {
 		writeJSONError(w, 403, "path denied")
 		return
 	}
@@ -107,7 +129,7 @@ func (s *Server) handleFilePeek(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, 404, "file not found")
 		return
 	}
-	if !localPath(root, real) || privatePath(real) {
+	if !allowed(real) || privatePath(real) {
 		writeJSONError(w, 403, "path denied")
 		return
 	}

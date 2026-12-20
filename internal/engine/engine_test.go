@@ -171,10 +171,12 @@ members:
 	}
 
 	// 1. CreateChat with empty Cwd -> auto-creates visible ~/HarnessWorkspaces/<date>-<slug>
+	extra := t.TempDir()
 	chat, err := eng.CreateChat(ctx, CreateChatParams{
-		Backend: "mock",
-		Model:   "mock-frontier",
-		Skills:  []string{"harness-meta", "bench-skill"},
+		ContextPaths: []string{extra},
+		Backend:      "mock",
+		Model:        "mock-frontier",
+		Skills:       []string{"harness-meta", "bench-skill"},
 	})
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
@@ -232,6 +234,9 @@ members:
 		t.Fatalf("PromoteChatToTeam: %v", err)
 	}
 
+	if len(runRec.ContextPaths) != 1 || runRec.ContextPaths[0] != canonicalPath(extra) {
+		t.Fatal("promotion lost context")
+	}
 	finalRun, err := eng.WaitForRun(ctx, runRec.ID)
 	if err != nil {
 		t.Fatalf("WaitForRun: %v", err)
@@ -2259,7 +2264,8 @@ members: [{id: lead, persona: coder-persona, can_complete: true}]
 `); err != nil {
 				t.Fatal(err)
 			}
-			chat, err := eng.CreateChat(ctx, CreateChatParams{Backend: "mock", Model: "mock-frontier", PersonaID: "coder-persona", Skills: []string{"harness-meta"}})
+			extra := t.TempDir()
+			chat, err := eng.CreateChat(ctx, CreateChatParams{ContextPaths: []string{extra}, Backend: "mock", Model: "mock-frontier", PersonaID: "coder-persona", Skills: []string{"harness-meta"}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2278,6 +2284,9 @@ members: [{id: lead, persona: coder-persona, can_complete: true}]
 				return txt
 			}
 			mock.SetAgentScript("lead", func(ctx context.Context, in adapter.MockTurnInput) (adapter.MockTurnOutput, error) {
+				if len(in.Config.AdditionalDirs) != 1 || in.Config.AdditionalDirs[0] != canonicalPath(extra) {
+					t.Error("missing inherited context")
+				}
 				if in.Config.Cwd != chat.Cwd || in.Config.WorkspaceAccess != "readwrite" {
 					t.Errorf("unexpected workspace %s %s", in.Config.Cwd, in.Config.WorkspaceAccess)
 				}

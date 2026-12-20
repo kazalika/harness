@@ -104,7 +104,8 @@ type SessionConfig struct {
 	RunID                   string
 	AgentID                 string
 	Cwd                     string
-	ReadOnlySkillDirs       []string          // Staged read-only (0555/0444) skill dirs for this agent
+	ReadOnlySkillDirs       []string // Staged read-only (0555/0444) skill dirs for this agent
+	AdditionalDirs          []string
 	ExtraWriteDirs          []string          // Empty by default
 	Env                     map[string]string // Includes required_env from local.env
 	Model                   string
@@ -277,4 +278,9 @@ func (q *QuotaSnapshot) MinRemainingPctForModel(model string) float64 {
 		return pct
 	}
 	return q.MinRemainingPct()
+}
+
+func (c SessionConfig) writeDirs() []string {
+	dirs := append([]string(nil), c.ExtraWriteDirs...)
+	return append(dirs, c.AdditionalDirs...)
 }

@@ -319,6 +319,7 @@ func (s *Server) buildRoutes() http.Handler {
 	apiMux.HandleFunc("POST /api/chats/{id}/model", s.handleSwitchChatModel)
 	apiMux.HandleFunc("POST /api/chats/{id}/cancel", s.handleCancelChatTurn)
 	apiMux.HandleFunc("POST /api/chats/{id}/permissions/{reqID}", s.handleResolveChatPermission)
+	apiMux.HandleFunc("POST /api/chats/{id}/context", s.handleChatContext)
 	apiMux.HandleFunc("POST /api/chats/{id}/promote", s.handlePromoteChat)
 	apiMux.HandleFunc("GET /api/chats/{id}/events", s.handleChatEventsSSE)
 

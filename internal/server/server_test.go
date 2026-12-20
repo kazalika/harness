@@ -359,8 +359,8 @@ func TestSystemCatalogAndQuotaCache(t *testing.T) {
 		Issues []config.ValidationIssue `json:"issues"`
 	}
 	_ = doBearer(http.MethodPost, "/api/catalog/validate", map[string]string{
-		"kind": "persona",
-		"id":   "bad-persona",
+		"kind":    "persona",
+		"id":      "bad-persona",
 		"content": "---\nid: bad-persona\nname: Bad\ndescription: Bad\n---\nHardcoded /home/alice/secret\n",
 	}, &valBad)
 	if valBad.Valid || len(valBad.Issues) == 0 {
@@ -486,6 +486,14 @@ func TestChatAsyncSSEResumePermissionsPromoteAndTeamRunMCP(t *testing.T) {
 		t.Fatalf("POST /api/chats expected 201, got %d", code)
 	}
 
+	extra := t.TempDir()
+	var updated store.ChatRecord
+	if code := doAPI(http.MethodPost, "/api/chats/"+chat.ID+"/context", map[string]any{"context_paths": []string{chat.Cwd, extra, extra}}, &updated); code != 200 || len(updated.ContextPaths) != 1 {
+		t.Fatalf("update context: %d %+v", code, updated)
+	}
+	if code := doAPI(http.MethodPost, "/api/chats/"+chat.ID+"/context", map[string]any{"context_paths": []string{filepath.Join(extra, "missing")}}, nil); code != 400 {
+		t.Fatalf("missing path: %d", code)
+	}
 	// 2. Open live SSE stream BEFORE sending message.
 	sseCtx, cancelSSE := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancelSSE()
@@ -581,12 +589,15 @@ func TestChatAsyncSSEResumePermissionsPromoteAndTeamRunMCP(t *testing.T) {
 	// 6. Promote Chat to Team Run ("starter-pair")!
 	var promotedRun store.RunRecord
 	if code := doAPI(http.MethodPost, "/api/chats/"+chat.ID+"/promote", map[string]any{
-		"team_id":    "starter-pair",
+		"team_id":     "starter-pair",
 		"profile_set": "agy-default",
 	}, &promotedRun); code != http.StatusCreated {
 		t.Fatalf("POST /api/chats/{id}/promote expected 201, got %d", code)
 	}
 
+	if len(promotedRun.ContextPaths) != 1 || promotedRun.ContextPaths[0] != updated.ContextPaths[0] {
+		t.Fatal("context lost on promotion")
+	}
 	// 7. Stream Team Run SSE events with Last-Event-ID=1 until run_completed!
 	runSSECtx, cancelRunSSE := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelRunSSE()
@@ -1477,7 +1488,17 @@ func TestFilePeek(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	c, err := env.st.CreateChat(store.ChatRecord{Cwd: root})
+	extra := t.TempDir()
+	focus := filepath.Join(parent, "spec.md")
+	for _, p := range []string{focus, filepath.Join(extra, "doc"), filepath.Join(extra, ".envdev")} {
+		if err := os.WriteFile(p, []byte("ok"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(parent, "outside"), filepath.Join(extra, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	c, err := env.st.CreateChat(store.ChatRecord{Cwd: root, ContextPaths: []string{extra, focus}, FocusFiles: []string{focus}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1490,6 +1511,7 @@ func TestFilePeek(t *testing.T) {
 		scope, path string
 		want        int
 	}{
+		{chat, filepath.Join(extra, "doc"), 200}, {chat, focus, 200}, {chat, filepath.Join(extra, "escape"), 403}, {chat, filepath.Join(extra, ".envdev"), 403}, {run, focus, 403},
 		{chat, "src/a.go", 200}, {chat, filepath.Join(root, "src/a.go"), 200}, {run, "ok", 200},
 		{chat, "../outside", 403}, {chat, filepath.Join(parent, "outside"), 403}, {chat, "link", 403}, {chat, "up/outside", 403},
 		{chat, "secret", 403}, {chat, ".env", 403}, {chat, "config/.env.local", 403}, {chat, ".git/config", 403}, {chat, "local.yaml", 403}, {chat, "x.PEM", 403},
@@ -1525,6 +1547,10 @@ func TestFilePeek(t *testing.T) {
 			if tc.path == "large" {
 				if !got.Truncated || len(got.Content) != 256<<10 {
 					t.Fatal("invalid truncation")
+				}
+			} else if tc.path == focus || tc.path == filepath.Join(extra, "doc") {
+				if got.Content != "ok" {
+					t.Fatal("invalid external source")
 				}
 			} else if got.Content != "package a\n" || got.Path != "src/a.go" || got.Lines != 1 || got.Truncated {
 				t.Fatal("invalid source")

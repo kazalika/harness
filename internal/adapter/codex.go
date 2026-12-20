@@ -369,9 +369,9 @@ type codexRateLimitSnapshot struct {
 }
 
 type codexGetRateLimitsResult struct {
-	OrdinaryUsageAllowed *bool                              `json:"ordinaryUsageAllowed"`
-	RateLimits           codexRateLimitSnapshot             `json:"rateLimits"`
-	RateLimitsByLimitID  map[string]codexRateLimitSnapshot  `json:"rateLimitsByLimitId"`
+	OrdinaryUsageAllowed *bool                             `json:"ordinaryUsageAllowed"`
+	RateLimits           codexRateLimitSnapshot            `json:"rateLimits"`
+	RateLimitsByLimitID  map[string]codexRateLimitSnapshot `json:"rateLimitsByLimitId"`
 }
 
 func formatCodexQuotaWindow(w *codexRateLimitWindow, fallback string) (windowID string, label string) {
@@ -952,7 +952,7 @@ func (s *codexSession) buildTurnArgsAndEnv(
 	}
 
 	var writeDirs []string
-	for _, d := range s.cfg.ExtraWriteDirs {
+	for _, d := range s.cfg.writeDirs() {
 		if trimmed := strings.TrimSpace(d); trimmed != "" {
 			writeDirs = append(writeDirs, trimmed)
 		}

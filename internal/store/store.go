@@ -609,12 +609,16 @@ func (s *Store) SubscribeRun(runID string, afterSeq int64) ([]Event, <-chan Even
 // --- Helpers ---
 
 func cloneChatRecord(r ChatRecord) ChatRecord {
+	r.ContextPaths = append([]string(nil), r.ContextPaths...)
+	r.FocusFiles = append([]string(nil), r.FocusFiles...)
 	r.Skills = append([]string(nil), r.Skills...)
 	r.PromotedRunIDs = append([]string(nil), r.PromotedRunIDs...)
 	return r
 }
 
 func cloneRunRecord(r RunRecord) RunRecord {
+	r.ContextPaths = append([]string(nil), r.ContextPaths...)
+	r.FocusFiles = append([]string(nil), r.FocusFiles...)
 	r.RecommendedArtifacts = append([]string(nil), r.RecommendedArtifacts...)
 	if r.CompletedAt != nil {
 		t := *r.CompletedAt

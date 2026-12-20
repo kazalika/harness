@@ -764,9 +764,9 @@ func TestNormalizeCodexModelAndEffort(t *testing.T) {
 		{"GPT-6.3-Astra", "xhigh", liveCatalog, "gpt-6.3-astra", "xhigh"},
 		{"GPT-6.1 Terra", "med", liveCatalog, "gpt-6.1-terra", "medium"},
 		{"GPT-6.2-Sol (High)", "", liveCatalog, "gpt-6.2-sol", "high"},
-		{"gpt-5.4", "medium", liveCatalog, "gpt-6.3-astra", "medium"},     // legacy placeholder upgraded when live cache exists
-		{"gpt-5.4-mini", "low", liveCatalog, "gpt-6.2-sol", "low"},        // legacy mini upgraded to sol
-		{"gpt-5.4", "medium", nil, "gpt-5.4", "medium"},                   // preserved as-is when no live cache overrides it
+		{"gpt-5.4", "medium", liveCatalog, "gpt-6.3-astra", "medium"}, // legacy placeholder upgraded when live cache exists
+		{"gpt-5.4-mini", "low", liveCatalog, "gpt-6.2-sol", "low"},    // legacy mini upgraded to sol
+		{"gpt-5.4", "medium", nil, "gpt-5.4", "medium"},               // preserved as-is when no live cache overrides it
 		{"custom-future-model", "ultra", nil, "custom-future-model", "xhigh"},
 	}
 	for _, tc := range cases {
@@ -1060,6 +1060,7 @@ func makeFakeCodexBinary(t *testing.T) string {
 }
 
 func TestCodexAdapterExecResumeStreamingAutonomyAndCancel(t *testing.T) {
+	t.Setenv("HARNESS_AGENT_TOKEN", "") // Isolate the fake child from a hosting agent.
 	fakeBin := makeFakeCodexBinary(t)
 	fakeCodexHome := filepath.Join(t.TempDir(), ".codex")
 	if err := os.MkdirAll(fakeCodexHome, 0o755); err != nil {
@@ -1489,4 +1490,23 @@ func TestCodexAdapterExternalMCPsExecAndResumeStdioHTTPAndApproval(t *testing.T)
 	assertHasConfigFlag(dump2.Args, `mcp_servers.harness.default_tools_approval_mode="approve"`, true)
 	assertHasConfigFlag(dump2.Args, `mcp_servers."chrome-devtools".default_tools_approval_mode="approve"`, false)
 	assertHasConfigFlag(dump2.Args, `mcp_servers.docs_http.default_tools_approval_mode="approve"`, false)
+}
+
+func TestAgyDoctorKeychain(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agy")
+	if err := os.WriteFile(bin, []byte(`#!/bin/sh
+case "$*" in
+ --version) echo fake ;;
+ "usage --json") echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"test"}]}}}' ;;
+ *) exit 1 ;;
+esac
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	a := NewAgyAdapter(AgyConfig{BinaryPath: bin, RealGeminiDir: dir})
+	h, err := a.Doctor(context.Background())
+	if err != nil || !h.Authenticated || h.Details["oauth_token"] != "cli_keychain" {
+		t.Fatalf("%+v %v", h, err)
+	}
 }

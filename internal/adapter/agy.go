@@ -140,6 +140,14 @@ func (a *AgyAdapter) Doctor(ctx context.Context) (BackendHealth, error) {
 			health.Details["oauth_token"] = "present"
 		} else {
 			health.Details["oauth_token"] = "missing"
+			if os.IsNotExist(sErr) {
+				probe, cancel := context.WithTimeout(ctx, 4*time.Second)
+				defer cancel()
+				if snap, err := a.QueryQuota(probe); err == nil && len(snap.Groups) > 0 {
+					health.Authenticated = true
+					health.Details["oauth_token"] = "cli_keychain"
+				}
+			}
 		}
 	}
 
@@ -248,6 +256,9 @@ func ParseAgyUsageJSON(raw []byte) (*QuotaSnapshot, error) {
 		return nil, fmt.Errorf("decode agy usage json: %w", err)
 	}
 
+	if parsed.Status != "SUCCESS" {
+		return nil, fmt.Errorf("agy usage did not succeed")
+	}
 	snap := &QuotaSnapshot{
 		Backend:   "agy",
 		FetchedAt: time.Now().UTC(),
@@ -640,7 +651,7 @@ func (s *agySession) handshakeAndInitSession(ctx context.Context) error {
 			addDirs = append(addDirs, d)
 		}
 	}
-	for _, d := range s.cfg.ExtraWriteDirs {
+	for _, d := range s.cfg.writeDirs() {
 		if strings.TrimSpace(d) != "" {
 			addDirs = append(addDirs, d)
 		}

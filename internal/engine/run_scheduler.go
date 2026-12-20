@@ -32,14 +32,16 @@ type StartRunParams struct {
 	Goal               string
 	SourceChatID       string
 	OrchestratedByChat bool `json:"orchestrated_by_chat,omitempty"`
-	Cwd                string
-	ProfileSet         string
-	Unattended         *bool
-	Autonomy           string
-	MemberOverrides    map[string]store.RunMemberOverride
-	MaxWallTime        string // Optional CLI override (e.g. --duration 4h)
-	MaxTotalTurns      int    // Optional override
-	InitialArtifacts   []InitialArtifact
+
+	ContextPaths     []string
+	Cwd              string
+	ProfileSet       string
+	Unattended       *bool
+	Autonomy         string
+	MemberOverrides  map[string]store.RunMemberOverride
+	MaxWallTime      string // Optional CLI override (e.g. --duration 4h)
+	MaxTotalTurns    int    // Optional override
+	InitialArtifacts []InitialArtifact
 }
 
 type queuedMessage struct {
@@ -57,17 +59,17 @@ type turnSlot struct {
 	mu        sync.Mutex
 	sem       chan struct{}
 	locker    *WorkspaceLocker
-	cwd       string
+	roots     []string
 	readonly  bool
 	heldSem   bool
 	unlockCwd func()
 }
 
-func newTurnSlot(sem chan struct{}, locker *WorkspaceLocker, cwd string, readonly bool) *turnSlot {
+func newTurnSlot(sem chan struct{}, locker *WorkspaceLocker, roots []string, readonly bool) *turnSlot {
 	return &turnSlot{
 		sem:      sem,
 		locker:   locker,
-		cwd:      cwd,
+		roots:    roots,
 		readonly: readonly,
 	}
 }
@@ -75,7 +77,7 @@ func newTurnSlot(sem chan struct{}, locker *WorkspaceLocker, cwd string, readonl
 func (s *turnSlot) acquire(ctx context.Context) error {
 	s.mu.Lock()
 	needSem := !s.heldSem
-	needCwd := s.unlockCwd == nil && s.locker != nil && s.cwd != ""
+	needCwd := s.unlockCwd == nil && s.locker != nil && len(s.roots) > 0
 	s.mu.Unlock()
 
 	if needSem {
@@ -95,7 +97,7 @@ func (s *turnSlot) acquire(ctx context.Context) error {
 	}
 
 	if needCwd {
-		unlock, err := s.locker.Acquire(ctx, s.cwd, s.readonly)
+		unlock, err := s.locker.acquireRoots(ctx, s.roots, s.readonly)
 		if err != nil {
 			s.release()
 			return err
@@ -173,22 +175,23 @@ type agentRuntime struct {
 }
 
 type runRuntime struct {
-	sourceChatID       string
-	orchestratedByChat bool
-	engine             *Engine
-	runID              string
-	team               *config.Team
-	entryID            string
-	goal               string
-	profileSet         string
-	baseCwd            string
-	isGitRepo          bool
-	unattended         bool
-	autonomy           adapter.AutonomyMode
-	stopCondition      config.StopCondition
-	budgets            config.TeamBudgets
-	startedAt          time.Time
-	priorWallTimeMs    int64
+	sourceChatID             string
+	orchestratedByChat       bool
+	engine                   *Engine
+	runID                    string
+	team                     *config.Team
+	entryID                  string
+	goal                     string
+	profileSet               string
+	ContextPaths, FocusFiles []string
+	baseCwd                  string
+	isGitRepo                bool
+	unattended               bool
+	autonomy                 adapter.AutonomyMode
+	stopCondition            config.StopCondition
+	budgets                  config.TeamBudgets
+	startedAt                time.Time
+	priorWallTimeMs          int64
 
 	sem        chan struct{}
 	notifyCh   chan struct{}
@@ -464,6 +467,10 @@ func (e *Engine) StartRun(ctx context.Context, params StartRunParams) (*store.Ru
 	if err != nil {
 		return nil, err
 	}
+	paths, files, err := normalizeContext(cwd, params.ContextPaths)
+	if err != nil {
+		return nil, err
+	}
 
 	profileSet := e.ws.EffectiveProfileSet(params.ProfileSet)
 	unattended := team.Defaults.Unattended
@@ -525,6 +532,8 @@ func (e *Engine) StartRun(ctx context.Context, params StartRunParams) (*store.Ru
 		SourceChatID:       params.SourceChatID,
 		OrchestratedByChat: params.OrchestratedByChat,
 		ProfileSet:         profileSet,
+		ContextPaths:       paths,
+		FocusFiles:         files,
 		Cwd:                cwd,
 		Unattended:         unattended,
 		Autonomy:           autonomyStr,
@@ -637,6 +646,8 @@ func (e *Engine) buildRunRuntime(
 		entryID:            team.Entry,
 		goal:               rec.Goal,
 		profileSet:         rec.ProfileSet,
+		ContextPaths:       rec.ContextPaths,
+		FocusFiles:         rec.FocusFiles,
 		baseCwd:            rec.Cwd,
 		isGitRepo:          isGit,
 		unattended:         rec.Unattended,
@@ -1138,7 +1149,8 @@ func (rt *runRuntime) checkQuotaBeforeTurn(ctx context.Context, ag *agentRuntime
 func (rt *runRuntime) executeAgentTurn(runCtx context.Context, ag *agentRuntime, batch []queuedMessage) {
 	defer rt.turnWg.Done()
 	readonly := ag.resolved.WorkspaceAccess == config.WorkspaceReadOnly
-	slot := newTurnSlot(rt.sem, rt.engine.wsLocks, ag.effectiveCwd, readonly)
+	roots := append(contextDirs(ag.effectiveCwd, rt.ContextPaths, rt.FocusFiles), ag.effectiveCwd)
+	slot := newTurnSlot(rt.sem, rt.engine.wsLocks, roots, readonly)
 	obs := &activeTurnObservation{}
 
 	defer func() {
@@ -1409,6 +1421,8 @@ func (rt *runRuntime) prepareAgentSession(ctx context.Context, ag *agentRuntime)
 		Goal:            rt.goal,
 		RoleID:          ag.id,
 		Persona:         ag.resolved.Persona,
+		ContextPaths:    rt.ContextPaths,
+		FocusFiles:      rt.FocusFiles,
 		Cwd:             ag.effectiveCwd,
 		WorkspaceAccess: ag.resolved.WorkspaceAccess,
 		AllowedPeers:    rt.team.AllowedPeers(ag.id),
@@ -1421,6 +1435,7 @@ func (rt *runRuntime) prepareAgentSession(ctx context.Context, ag *agentRuntime)
 	sessCfg := adapter.SessionConfig{
 		RunID:                   rt.runID,
 		AgentID:                 ag.id,
+		AdditionalDirs:          contextDirs(ag.effectiveCwd, rt.ContextPaths, rt.FocusFiles),
 		Cwd:                     ag.effectiveCwd,
 		ReadOnlySkillDirs:       ag.readOnlySkillDirs,
 		Env:                     ag.resolved.Env,

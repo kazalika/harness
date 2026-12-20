@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"sync"
 )
 
@@ -34,8 +35,7 @@ func canonicalPath(p string) string {
 	return filepath.Clean(abs)
 }
 
-func (l *WorkspaceLocker) getLock(cwd string) *pathRWLock {
-	key := canonicalPath(cwd)
+func (l *WorkspaceLocker) getLock(key string) *pathRWLock {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	pl, ok := l.locks[key]
@@ -52,7 +52,7 @@ func (l *WorkspaceLocker) Acquire(ctx context.Context, cwd string, readonly bool
 	if cwd == "" {
 		return func() {}, nil
 	}
-	return l.getLock(cwd).acquire(ctx, readonly)
+	return l.getLock(canonicalPath(cwd)).acquire(ctx, readonly)
 }
 
 type lockWaiter struct {
@@ -167,4 +167,30 @@ func (p *pathRWLock) wakeNextLocked() {
 		p.activeReads++
 		close(r.ready)
 	}
+}
+
+// Resolve keys once, before sorting. Never re-resolve a key mid-acquisition.
+func (l *WorkspaceLocker) acquireRoots(ctx context.Context, roots []string, readonly bool) (func(), error) {
+	keys := make([]string, 0, len(roots))
+	for _, p := range roots {
+		if p != "" {
+			keys = append(keys, canonicalPath(p))
+		}
+	}
+	slices.Sort(keys)
+	var releases []func()
+	release := func() {
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
+		}
+	}
+	for _, key := range slices.Compact(keys) {
+		unlock, err := l.getLock(key).acquire(ctx, readonly)
+		if err != nil {
+			release()
+			return nil, err
+		}
+		releases = append(releases, unlock)
+	}
+	return release, nil
 }

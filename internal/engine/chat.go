@@ -17,16 +17,18 @@ import (
 
 // CreateChatParams configures a new Single Chat session.
 type CreateChatParams struct {
-	Title      string
-	Cwd        string
-	ProfileSet string
-	Tier       string
-	Backend    string
-	Model      string
-	Effort     string
-	PersonaID  string
-	Skills     []string
-	Autonomy   string
+	Title string
+
+	ContextPaths []string
+	Cwd          string
+	ProfileSet   string
+	Tier         string
+	Backend      string
+	Model        string
+	Effort       string
+	PersonaID    string
+	Skills       []string
+	Autonomy     string
 }
 
 // SwitchChatModelParams updates model, backend, persona, or skills on an existing Single Chat.
@@ -43,9 +45,11 @@ type SwitchChatModelParams struct {
 
 // PromoteChatParams configures promoting a Single Chat into a full Team Run.
 type PromoteChatParams struct {
-	ChatID          string
-	TeamID          string
-	Goal            string
+	ChatID string
+	TeamID string
+	Goal   string
+
+	ContextPaths    []string
 	Cwd             string
 	ProfileSet      string
 	Unattended      *bool
@@ -61,7 +65,7 @@ type chatRuntime struct {
 	backend              string
 	mcpToken             string
 	pendingPermReqID     string
-	wsLockCwd            string
+	wsRoots              []string
 	wsLockReadOnly       bool
 	wsUnlock             func()
 	wsTurnCtx            context.Context
@@ -182,6 +186,10 @@ func (e *Engine) CreateChat(_ context.Context, params CreateChatParams) (*store.
 	if err != nil {
 		return nil, err
 	}
+	paths, files, err := normalizeContext(cwd, params.ContextPaths)
+	if err != nil {
+		return nil, err
+	}
 
 	effTier, effBackend, effModel, effEffort, effSkills, persona := e.resolveChatModelAndPersona(
 		params.ProfileSet, params.Tier, params.Backend, params.Model, params.Effort, params.PersonaID, params.Skills,
@@ -206,15 +214,17 @@ func (e *Engine) CreateChat(_ context.Context, params CreateChatParams) (*store.
 	}
 
 	return e.store.CreateChat(store.ChatRecord{
-		Title:     title,
-		Cwd:       cwd,
-		Backend:   effBackend,
-		Model:     effModel,
-		Effort:    effEffort,
-		Tier:      effTier,
-		PersonaID: strings.TrimSpace(params.PersonaID),
-		Skills:    effSkills,
-		Autonomy:  string(autonomyMode),
+		Title:        title,
+		ContextPaths: paths,
+		FocusFiles:   files,
+		Cwd:          cwd,
+		Backend:      effBackend,
+		Model:        effModel,
+		Effort:       effEffort,
+		Tier:         effTier,
+		PersonaID:    strings.TrimSpace(params.PersonaID),
+		Skills:       effSkills,
+		Autonomy:     string(autonomyMode),
 	})
 }
 
@@ -437,17 +447,18 @@ func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID,
 		}
 	}
 
-	unlockCwd, err := e.wsLocks.Acquire(ctx, chat.Cwd, wsAccess == config.WorkspaceReadOnly)
+	roots := append(contextDirs(chat.Cwd, chat.ContextPaths, chat.FocusFiles), chat.Cwd)
+	unlockCwd, err := e.wsLocks.acquireRoots(ctx, roots, wsAccess == config.WorkspaceReadOnly)
 	if err != nil {
 		return nil, err
 	}
 	rt.mu.Lock()
-	rt.wsLockCwd, rt.wsLockReadOnly, rt.wsUnlock, rt.wsTurnCtx = chat.Cwd, wsAccess == config.WorkspaceReadOnly, unlockCwd, ctx
+	rt.wsRoots, rt.wsLockReadOnly, rt.wsUnlock, rt.wsTurnCtx = roots, wsAccess == config.WorkspaceReadOnly, unlockCwd, ctx
 	rt.mu.Unlock()
 	defer func() {
 		rt.mu.Lock()
 		unlock := rt.wsUnlock
-		rt.wsLockCwd, rt.wsLockReadOnly, rt.wsUnlock, rt.wsTurnCtx = "", false, nil, nil
+		rt.wsRoots, rt.wsLockReadOnly, rt.wsUnlock, rt.wsTurnCtx = nil, false, nil, nil
 		rt.mu.Unlock()
 		if unlock != nil {
 			unlock()
@@ -599,7 +610,11 @@ func (e *Engine) PromoteChatToTeam(ctx context.Context, params PromoteChatParams
 		cwd = chat.Cwd
 	}
 
+	if params.ContextPaths == nil {
+		params.ContextPaths = chat.ContextPaths
+	}
 	runRec, err := e.StartRun(ctx, StartRunParams{
+		ContextPaths:    params.ContextPaths,
 		TeamID:          params.TeamID,
 		Goal:            goal,
 		SourceChatID:    chat.ID,
@@ -707,6 +722,8 @@ func (e *Engine) ensureChatSession(
 		IsTeamRun:       false,
 		RoleID:          "assistant",
 		Persona:         persona,
+		ContextPaths:    rec.ContextPaths,
+		FocusFiles:      rec.FocusFiles,
 		Cwd:             rec.Cwd,
 		WorkspaceAccess: wsAccess,
 		HasHarnessMeta:  hasMeta,
@@ -723,6 +740,7 @@ func (e *Engine) ensureChatSession(
 
 	newSess, sErr := ad.StartSession(ctx, adapter.SessionConfig{
 		AgentID:                 "chat",
+		AdditionalDirs:          contextDirs(rec.Cwd, rec.ContextPaths, rec.FocusFiles),
 		Cwd:                     rec.Cwd,
 		ReadOnlySkillDirs:       roSkillDirs,
 		Env:                     skillEnv,

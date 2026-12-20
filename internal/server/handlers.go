@@ -587,32 +587,35 @@ func (s *Server) handleListChats(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleCreateChat(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Title      string   `json:"title"`
-		Cwd        string   `json:"cwd"`
-		ProfileSet string   `json:"profile_set"`
-		Tier       string   `json:"tier"`
-		Backend    string   `json:"backend"`
-		Model      string   `json:"model"`
-		Effort     string   `json:"effort"`
-		PersonaID  string   `json:"persona_id"`
-		Skills     []string `json:"skills"`
-		Autonomy   string   `json:"autonomy"`
+		Title string `json:"title"`
+
+		ContextPaths []string `json:"context_paths,omitempty"`
+		Cwd          string   `json:"cwd"`
+		ProfileSet   string   `json:"profile_set"`
+		Tier         string   `json:"tier"`
+		Backend      string   `json:"backend"`
+		Model        string   `json:"model"`
+		Effort       string   `json:"effort"`
+		PersonaID    string   `json:"persona_id"`
+		Skills       []string `json:"skills"`
+		Autonomy     string   `json:"autonomy"`
 	}
 	if err := decodeJSONBody(w, r, &req, true); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	chat, err := s.eng.CreateChat(r.Context(), engine.CreateChatParams{
-		Title:      req.Title,
-		Cwd:        req.Cwd,
-		ProfileSet: req.ProfileSet,
-		Tier:       req.Tier,
-		Backend:    req.Backend,
-		Model:      req.Model,
-		Effort:     req.Effort,
-		PersonaID:  req.PersonaID,
-		Skills:     req.Skills,
-		Autonomy:   req.Autonomy,
+		Title:        req.Title,
+		ContextPaths: req.ContextPaths,
+		Cwd:          req.Cwd,
+		ProfileSet:   req.ProfileSet,
+		Tier:         req.Tier,
+		Backend:      req.Backend,
+		Model:        req.Model,
+		Effort:       req.Effort,
+		PersonaID:    req.PersonaID,
+		Skills:       req.Skills,
+		Autonomy:     req.Autonomy,
 	})
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -768,12 +771,14 @@ func (s *Server) handleResolveChatPermission(w http.ResponseWriter, r *http.Requ
 func (s *Server) handlePromoteChat(w http.ResponseWriter, r *http.Request) {
 	chatID := r.PathValue("id")
 	var req struct {
-		TeamID          string                            `json:"team_id"`
-		Goal            string                            `json:"goal"`
-		Cwd             string                            `json:"cwd"`
-		ProfileSet      string                            `json:"profile_set"`
-		Unattended      *bool                             `json:"unattended"`
-		Autonomy        string                            `json:"autonomy"`
+		TeamID string `json:"team_id"`
+		Goal   string `json:"goal"`
+
+		ContextPaths    []string                           `json:"context_paths,omitempty"`
+		Cwd             string                             `json:"cwd"`
+		ProfileSet      string                             `json:"profile_set"`
+		Unattended      *bool                              `json:"unattended"`
+		Autonomy        string                             `json:"autonomy"`
 		MemberOverrides map[string]store.RunMemberOverride `json:"member_overrides"`
 	}
 	if err := decodeJSONBody(w, r, &req, false); err != nil {
@@ -788,6 +793,7 @@ func (s *Server) handlePromoteChat(w http.ResponseWriter, r *http.Request) {
 		ChatID:          chatID,
 		TeamID:          req.TeamID,
 		Goal:            req.Goal,
+		ContextPaths:    req.ContextPaths,
 		Cwd:             req.Cwd,
 		ProfileSet:      req.ProfileSet,
 		Unattended:      req.Unattended,
@@ -823,15 +829,17 @@ func (s *Server) handleListRuns(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		TeamID          string                            `json:"team_id"`
-		Goal            string                            `json:"goal"`
-		Cwd             string                            `json:"cwd"`
-		ProfileSet      string                            `json:"profile_set"`
-		Unattended      *bool                             `json:"unattended"`
-		Autonomy        string                            `json:"autonomy"`
+		TeamID string `json:"team_id"`
+		Goal   string `json:"goal"`
+
+		ContextPaths    []string                           `json:"context_paths,omitempty"`
+		Cwd             string                             `json:"cwd"`
+		ProfileSet      string                             `json:"profile_set"`
+		Unattended      *bool                              `json:"unattended"`
+		Autonomy        string                             `json:"autonomy"`
 		MemberOverrides map[string]store.RunMemberOverride `json:"member_overrides"`
-		MaxWallTime     string                            `json:"max_wall_time"`
-		MaxTotalTurns   int                               `json:"max_total_turns"`
+		MaxWallTime     string                             `json:"max_wall_time"`
+		MaxTotalTurns   int                                `json:"max_total_turns"`
 	}
 	if err := decodeJSONBody(w, r, &req, false); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -840,6 +848,7 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 	runRec, err := s.eng.StartRun(s.bgCtx, engine.StartRunParams{
 		TeamID:          req.TeamID,
 		Goal:            req.Goal,
+		ContextPaths:    req.ContextPaths,
 		Cwd:             req.Cwd,
 		ProfileSet:      req.ProfileSet,
 		Unattended:      req.Unattended,
@@ -1113,4 +1122,20 @@ func (s *Server) handleGetRunArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, art)
+}
+
+func (s *Server) handleChatContext(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ContextPaths []string `json:"context_paths"`
+	}
+	if err := decodeJSONBody(w, r, &req, true); err != nil || req.ContextPaths == nil {
+		writeJSONError(w, 400, "expected context_paths array")
+		return
+	}
+	chat, err := s.eng.UpdateChatContext(r.PathValue("id"), req.ContextPaths)
+	if err != nil {
+		writeJSONError(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, chat)
 }

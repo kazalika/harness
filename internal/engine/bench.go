@@ -14,6 +14,7 @@ import (
 
 // BenchmarkParams configures `harness bench` multi-team evaluation (§7.2 ARCHITECTURE.md).
 type BenchmarkParams struct {
+	ContextPaths   []string
 	Task           string   // Task / goal text
 	TeamIDs        []string // Team configurations to benchmark against one another
 	SourceWorkdir  string   // Optional source repository/directory to clone per team
@@ -97,6 +98,7 @@ func (e *Engine) RunBenchmark(ctx context.Context, params BenchmarkParams) (*Ben
 		runRec, err := e.StartRun(ctx, StartRunParams{
 			TeamID:        teamID,
 			Goal:          task,
+			ContextPaths:  params.ContextPaths,
 			Cwd:           teamWorkdir,
 			ProfileSet:    params.ProfileSet,
 			Unattended:    &unattended,
@@ -150,7 +152,7 @@ func (e *Engine) RunBenchmark(ctx context.Context, params BenchmarkParams) (*Ben
 	}
 
 	if strings.TrimSpace(params.JudgePersonaID) != "" && len(report.Results) > 0 {
-		verdict, err := e.runBenchmarkJudge(ctx, params.JudgePersonaID, params.ProfileSet, outRoot, report)
+		verdict, err := e.runBenchmarkJudge(ctx, params.JudgePersonaID, params.ProfileSet, outRoot, report, params.ContextPaths)
 		if err == nil {
 			report.JudgeVerdict = verdict
 		}
@@ -210,12 +212,13 @@ func copyWorkspaceTree(srcRoot, dstRoot string) error {
 	})
 }
 
-func (e *Engine) runBenchmarkJudge(ctx context.Context, judgePersonaID, profileSet, cwd string, rep *BenchmarkReport) (string, error) {
+func (e *Engine) runBenchmarkJudge(ctx context.Context, judgePersonaID, profileSet, cwd string, rep *BenchmarkReport, paths []string) (string, error) {
 	chat, err := e.CreateChat(ctx, CreateChatParams{
-		Title:      "Benchmark Judge",
-		Cwd:        cwd,
-		ProfileSet: profileSet,
-		PersonaID:  judgePersonaID,
+		Title:        "Benchmark Judge",
+		ContextPaths: paths,
+		Cwd:          cwd,
+		ProfileSet:   profileSet,
+		PersonaID:    judgePersonaID,
 	})
 	if err != nil {
 		return "", err

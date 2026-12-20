@@ -40,11 +40,14 @@ func (h *ContextHydrator) ShouldNativeResume(prevBackend, nextBackend, providerS
 
 // SystemEnvelopeInput carries role, topology, and staged skill metadata for building the SystemEnvelope.
 type SystemEnvelopeInput struct {
-	IsTeamRun       bool
-	TeamName        string
-	Goal            string
-	RoleID          string
-	Persona         *config.Persona
+	IsTeamRun bool
+	TeamName  string
+	Goal      string
+	RoleID    string
+	Persona   *config.Persona
+
+	ContextPaths    []string
+	FocusFiles      []string
 	Cwd             string
 	WorkspaceAccess config.WorkspaceAccess
 	AllowedPeers    []string
@@ -71,6 +74,12 @@ func (h *ContextHydrator) BuildSystemEnvelope(in SystemEnvelopeInput) string {
 
 	fmt.Fprintf(&sb, "## Workspace Rules\n")
 	fmt.Fprintf(&sb, "- Working directory: `%s` (access: `%s`)\n", in.Cwd, nonEmptyAccess(in.WorkspaceAccess))
+	for _, dir := range contextDirs(in.Cwd, in.ContextPaths, in.FocusFiles) {
+		fmt.Fprintf(&sb, "- Additional directory: %q\n", dir)
+	}
+	for _, file := range in.FocusFiles {
+		fmt.Fprintf(&sb, "- Focus file: %q\n", file)
+	}
 	if in.WorkspaceAccess == config.WorkspaceReadOnly {
 		sb.WriteString("- Your role is `readonly`: inspect files and share findings via artifacts/messages; do not modify repository files directly.\n")
 	}

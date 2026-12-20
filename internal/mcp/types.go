@@ -47,13 +47,15 @@ type Coordinator interface {
 
 // RunStartArgs only exposes options a chat may supply. The token determines the source chat.
 type RunStartArgs struct {
-	TeamID        string `json:"team_id"`
-	Goal          string `json:"goal"`
-	Cwd           string `json:"cwd"`
-	Autonomy      string `json:"autonomy"`
-	Unattended    *bool  `json:"unattended"`
-	MaxWallTime   string `json:"max_wall_time"`
-	MaxTotalTurns int    `json:"max_total_turns"`
+	TeamID string `json:"team_id"`
+	Goal   string `json:"goal"`
+
+	ContextPaths  []string `json:"context_paths,omitempty"`
+	Cwd           string   `json:"cwd"`
+	Autonomy      string   `json:"autonomy"`
+	Unattended    *bool    `json:"unattended"`
+	MaxWallTime   string   `json:"max_wall_time"`
+	MaxTotalTurns int      `json:"max_total_turns"`
 }
 
 type RunControlArgs struct {

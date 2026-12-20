@@ -1,3 +1,4 @@
+import {contextField, workspacePaths} from './context.js';
 import {chatUsage, tokenSummary} from './metrics.js';
 import {teamSheet} from '../graph.js';
 import {picker} from './picker.js';
@@ -94,6 +95,7 @@ function renderCreateChatForm() {
           <label for="chat-cwd">Рабочая папка (Cwd)</label>
           <input id="chat-cwd" name="cwd" type="text" class="mono-input" placeholder="Оставьте пустым для ~/HarnessWorkspaces/YYYY-MM-DD-...">
         </div>
+        ${contextField('chat')}
 
         <div class="form-group">
           <label for="chat-initial-prompt">Первое сообщение (опционально)</label>
@@ -340,11 +342,12 @@ function renderActiveChatView() {
           <span class="badge ${isFullAccess(curChatAutonomy) ? 'badge-full-access' : ''}" title="Текущий режим доступа">${escapeHTML(formatAutonomyBadge(curChatAutonomy))}</span>
           ${c.persona_id ? `<span class="badge badge-running">@${escapeHTML(c.persona_id)}</span>` : ''}
           ${skillsBadges}
-          <span class="cwd-pill" title="${escapeHTML(c.cwd)}">${escapeHTML(c.cwd)}</span>
+          ${workspacePaths(c)}
         </div>
       </div>
 
       <div class="chat-controls">
+        <button class="btn btn-sm" data-action="edit-context">Контекст</button>
         <button class="btn btn-sm" data-action="metrics" aria-pressed="${document.body.classList.contains('metrics')}">Σ Метрики</button>
         ${state.chatGenerating ? `<button type="button" class="btn btn-sm btn-danger" data-action="stop-chat">Стоп</button>` : ''}
         <button type="button" class="btn btn-sm btn-purple" data-action="open-promote-modal">Передать команде ↗</button>

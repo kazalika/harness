@@ -113,6 +113,9 @@ func (e *Engine) StartChatRun(ctx context.Context, chatID string, a mcp.RunStart
 	}
 	if strings.TrimSpace(a.Cwd) == "" {
 		a.Cwd = chat.Cwd
+		if a.ContextPaths == nil {
+			a.ContextPaths = chat.ContextPaths
+		}
 	}
 	if a.MaxWallTime != "" {
 		if d, err := time.ParseDuration(a.MaxWallTime); err != nil || d <= 0 {
@@ -123,7 +126,7 @@ func (e *Engine) StartChatRun(ctx context.Context, chatID string, a mcp.RunStart
 		return nil, fmt.Errorf("invalid max_total_turns")
 	}
 	return e.StartRun(ctx, StartRunParams{
-		TeamID: a.TeamID, Goal: a.Goal, Cwd: a.Cwd, SourceChatID: chatID, OrchestratedByChat: true,
+		TeamID: a.TeamID, Goal: a.Goal, Cwd: a.Cwd, ContextPaths: a.ContextPaths, SourceChatID: chatID, OrchestratedByChat: true,
 		Autonomy: a.Autonomy, Unattended: a.Unattended, MaxWallTime: a.MaxWallTime, MaxTotalTurns: a.MaxTotalTurns,
 	})
 }
@@ -305,7 +308,7 @@ func (e *Engine) WaitChatRuns(ctx context.Context, chatID string, runIDs []strin
 	}
 	rt := e.getOrCreateChatRuntime(chatID)
 	rt.mu.Lock()
-	unlock, cwd, ro, turnCtx := rt.wsUnlock, rt.wsLockCwd, rt.wsLockReadOnly, rt.wsTurnCtx
+	unlock, cwd, ro, turnCtx := rt.wsUnlock, rt.wsRoots, rt.wsLockReadOnly, rt.wsTurnCtx
 	if turnCtx != nil && unlock == nil {
 		rt.mu.Unlock()
 		return nil, fmt.Errorf("another run_wait is already in progress")
@@ -317,7 +320,7 @@ func (e *Engine) WaitChatRuns(ctx context.Context, chatID string, runIDs []strin
 		unlock()
 		turnDone = turnCtx.Done()
 		defer func() {
-			release, lockErr := e.wsLocks.Acquire(turnCtx, cwd, ro)
+			release, lockErr := e.wsLocks.acquireRoots(turnCtx, cwd, ro)
 			if lockErr != nil {
 				if err == nil {
 					err = lockErr

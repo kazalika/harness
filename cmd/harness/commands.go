@@ -450,6 +450,7 @@ func (e *cliEnv) cmdChat(ctx context.Context, args []string) int {
 	fs.StringVar(skillsCSV, "skills", "", "Comma-separated skill IDs")
 	autonomy := fs.String("a", "", "Autonomy mode (full-access | workspace-auto | supervised)")
 	fs.StringVar(autonomy, "autonomy", "", "Autonomy mode (full-access | workspace-auto | supervised)")
+	paths := contextFlags(fs)
 	cwd := fs.String("C", "", "Working directory (default: ~/HarnessWorkspaces/...)")
 	fs.StringVar(cwd, "cwd", "", "Working directory")
 	chatIDFlag := fs.String("chat", "", "Resume existing chat ID")
@@ -495,6 +496,14 @@ func (e *cliEnv) cmdChat(ctx context.Context, args []string) int {
 			fmt.Fprintf(e.stderr, "open chat %q failed: %v\n", *chatIDFlag, err)
 			return 1
 		}
+		if len(*paths) > 0 {
+			var updated store.ChatRecord
+			if _, err := client.doJSON(ctx, http.MethodPost, "/api/chats/"+chat.ID+"/context", map[string]any{"context_paths": append(chat.ContextPaths, (*paths)...)}, &updated); err != nil {
+				fmt.Fprintf(e.stderr, "update chat context failed: %v\n", err)
+				return 1
+			}
+			chat.ChatRecord = updated
+		}
 		if strings.TrimSpace(*autonomy) != "" {
 			var updated store.ChatRecord
 			if _, err := client.doJSON(ctx, http.MethodPost, "/api/chats/"+chat.ID+"/model", map[string]any{
@@ -508,14 +517,15 @@ func (e *cliEnv) cmdChat(ctx context.Context, args []string) int {
 	} else {
 		var created store.ChatRecord
 		_, err := client.doJSON(ctx, http.MethodPost, "/api/chats", map[string]any{
-			"tier":       *tier,
-			"backend":    *backend,
-			"model":      *model,
-			"effort":     *effort,
-			"persona_id": *persona,
-			"skills":     skills,
-			"autonomy":   strings.TrimSpace(*autonomy),
-			"cwd":        *cwd,
+			"tier":          *tier,
+			"backend":       *backend,
+			"model":         *model,
+			"effort":        *effort,
+			"persona_id":    *persona,
+			"skills":        skills,
+			"autonomy":      strings.TrimSpace(*autonomy),
+			"context_paths": *paths,
+			"cwd":           *cwd,
 		}, &created)
 		if err != nil {
 			fmt.Fprintf(e.stderr, "create chat failed: %v\n", err)
@@ -788,6 +798,7 @@ func (e *cliEnv) cmdRun(ctx context.Context, args []string) int {
 	goal := fs.String("goal", "", "Goal text for the team")
 	goalFile := fs.String("goal-file", "", "Read goal text from file")
 	fs.StringVar(goalFile, "task", "", "Alias for --goal-file")
+	paths := contextFlags(fs)
 	cwd := fs.String("C", "", "Target project directory (default: ~/HarnessWorkspaces/...)")
 	fs.StringVar(cwd, "cwd", "", "Target project directory")
 	duration := fs.String("duration", "", "Override max_wall_time budget (e.g. 1h, 6h)")
@@ -848,6 +859,7 @@ func (e *cliEnv) cmdRun(ctx context.Context, args []string) int {
 	reqPayload := map[string]any{
 		"team_id":         strings.TrimSpace(*teamID),
 		"goal":            resolvedGoal,
+		"context_paths":   *paths,
 		"cwd":             strings.TrimSpace(*cwd),
 		"profile_set":     strings.TrimSpace(*profileSet),
 		"autonomy":        strings.TrimSpace(*autonomy),
@@ -1415,6 +1427,7 @@ func (e *cliEnv) cmdBench(ctx context.Context, args []string) int {
 	goal := fs.String("goal", "", "Benchmark task / goal text")
 	goalFile := fs.String("goal-file", "", "Path to markdown/text file containing benchmark task")
 	fs.StringVar(goalFile, "task", "", "Alias for --goal-file")
+	paths := contextFlags(fs)
 	cwd := fs.String("C", "", "Optional source project directory to clone per team")
 	fs.StringVar(cwd, "workdir", "", "Alias for -C")
 	judge := fs.String("judge", "", "Optional critic persona ID for comparative verdict")
@@ -1461,6 +1474,7 @@ func (e *cliEnv) cmdBench(ctx context.Context, args []string) int {
 	rep, err := eng.RunBenchmark(ctx, engine.BenchmarkParams{
 		Task:           resolvedGoal,
 		TeamIDs:        teamIDs,
+		ContextPaths:   *paths,
 		SourceWorkdir:  strings.TrimSpace(*cwd),
 		ProfileSet:     strings.TrimSpace(*profileSet),
 		MaxWallTime:    strings.TrimSpace(*duration),
@@ -1556,4 +1570,12 @@ func ternary(cond bool, a, b string) string {
 		return a
 	}
 	return b
+}
+
+func contextFlags(fs *flag.FlagSet) *[]string {
+	var paths []string
+	for _, name := range []string{"add-dir", "path"} {
+		fs.Func(name, "Additional context directory or file (repeatable)", func(v string) error { paths = append(paths, v); return nil })
+	}
+	return &paths
 }

@@ -89,6 +89,30 @@ harness validate
 
 ---
 
+## Обновление (Upgrade)
+
+На macOS, Linux и WSL2 повторно выполнять `harness init` не нужно.
+
+1. **Обнови движок и встроенный Web UI одной командой.** Установщик проверит бинарник по `SHA256SUMS`. Состояние `state/`, файлы `local.env`, `local.yaml`, `harness.yaml`, твои личности, скиллы и команды сохранятся.
+
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/kazalika/harness/main/install.sh | sh
+   ```
+
+2. **Перезапусти демон после завершения активных задач.** Запущенный процесс продолжает обслуживать старый интерфейс из памяти. В терминале демона нажми `Ctrl+C`, затем запусти `harness ui` или привычный `harness up`. Обнови вкладку без кеша сочетанием `Cmd+Shift+R` на macOS или `Ctrl+Shift+R` на Windows и Linux.
+
+3. **Обнови закрытую библиотеку отдельно**, если пользуешься ей. Выполни `harness pack pull <owner/repo>` для своего репозитория. Пример для пользователей с доступом к авторскому пакету
+
+   ```sh
+   harness pack pull kazalika/harness-pack
+   ```
+
+4. **Проверь версию, адаптеры и конфигурацию** командой
+
+   ```sh
+   harness --version && harness doctor && harness validate
+   ```
+
 ## 2. Перенос между WSL2 и macOS
 
 Установи Harness и авторизуй CLI на каждой машине отдельно. Для переноса библиотеки скопируй из `~/.harness` файлы и каталоги `harness.yaml`, `personas/`, `skills/` и `teams/`. Сохрани резервную копию своих изменений. Оставь `state/`, `local.yaml` и `local.env` на исходной машине. Настрой локальные пути и секреты заново и выполни `harness validate`.
