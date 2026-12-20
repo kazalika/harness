@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Harness — Мультиагентная платформа</title>
+  <script src="/static/theme.js"></script>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <div class="workspace-grid">
+      <aside class="sidebar" id="sidebar">
+        <div class="row brand"><button data-action="collapse" aria-label="Свернуть панель" title="Свернуть боковую панель"></button>
+          <strong>Harness</strong><span id="conn-badge" role="status"></span><button data-action="palette" title="Быстрый переход (Ctrl + K)" aria-label="Палитра команд">⌘K</button><button data-action="theme" aria-label="Переключить тему" title="Переключить тему"></button>
+        </div>
+        <nav><button class="top-tab active" data-nav="chats">Работа</button>
+          <button class="top-tab" data-nav="library">Библиотека</button></nav>
+        <div class="sidebar-header" id="sidebar-header"></div>
+        <div class="sidebar-list" id="sidebar-list"></div>
+        <footer>
+          <div class="row quota-header">
+            <span>Подписки</span>
+            <span id="quota-status" role="status"></span>
+            <button id="btn-refresh-quota" data-action="refresh-quota" aria-label="Обновить лимиты подписок" title="Обновить лимиты подписок"></button>
+          </div>
+          <div id="quota-buckets"></div></footer>
+      </aside>
+      <main class="main-stage" id="main-stage"></main>
+    </div>
+  </div>
+
+  <dialog id="command-bar" aria-label="Палитра команд">
+    <div class="command-input"><input id="cmdk-input" type="search" role="combobox" aria-expanded="true" aria-controls="commands" aria-label="Поиск по рабочей среде" placeholder="Поиск запусков, чатов, артефактов и действий…" autocomplete="off"><kbd>Esc</kbd></div>
+    <div id="commands" role="listbox" aria-label="Результаты"></div>
+    <div class="command-help">↑ ↓ Выбор　 ↵ Открыть</div>
+  </dialog>
+  <!-- Modal Backdrop (Promote Chat to Team / Dialogs) -->
+  <div id="modal-root" class="modal-backdrop hidden"></div>
+
+  <!-- Toast Notifications -->
+  <div id="toast-container" aria-live="polite" class="toast-container"></div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

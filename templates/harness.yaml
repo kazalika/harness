@@ -1,0 +1,34 @@
+# Основная конфигурация платформы Harness (синхронизируется через Git между машинами).
+# Для локальных переопределений конкретной машины используйте файл local.yaml (он в .gitignore).
+
+server:
+  host: "127.0.0.1"
+  port: 7470
+
+default_profile_set: "agy-default"
+default_scratch_dir: "~/HarnessWorkspaces"
+
+profile_sets:
+  agy-default:
+    frontier:  { backend: "agy", model: "Gemini 4 Carbon",   effort: "high" }
+    reasoning: { backend: "agy", model: "Gemini 4 Neon",     effort: "high" }
+    coder:     { backend: "agy", model: "Gemini 4 Neon",     effort: "medium" }
+    fast:      { backend: "agy", model: "Gemini 4 Hydrogen", effort: "low" }
+
+  agy-economy:
+    frontier:  { backend: "agy", model: "Gemini 4 Neon",     effort: "medium" }
+    reasoning: { backend: "agy", model: "Gemini 4 Hydrogen", effort: "high" }
+    coder:     { backend: "agy", model: "Gemini 4 Hydrogen", effort: "medium" }
+    fast:      { backend: "agy", model: "Gemini 4 Hydrogen", effort: "low" }
+
+  hybrid-agy-codex:
+    frontier:  { backend: "agy",   model: "Gemini 4 Carbon",   effort: "high" }
+    reasoning: { backend: "agy",   model: "Gemini 4 Neon",     effort: "high" }
+    coder:     { backend: "codex", model: "gpt-6.3-astra",     effort: "medium" }
+    fast:      { backend: "agy",   model: "Gemini 4 Hydrogen", effort: "low" }
+
+  codex-default:
+    frontier:  { backend: "codex", model: "gpt-6.3-astra", effort: "high" }
+    reasoning: { backend: "codex", model: "gpt-6.3-astra", effort: "high" }
+    coder:     { backend: "codex", model: "gpt-6.3-astra", effort: "medium" }
+    fast:      { backend: "codex", model: "gpt-6.2-sol",   effort: "low" }

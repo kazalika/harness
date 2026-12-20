@@ -1,0 +1,1102 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"harness/internal/adapter"
+	"harness/internal/config"
+	"harness/internal/engine"
+	"harness/internal/store"
+)
+
+// --- JSON Helpers ---
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(payload)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"error": msg})
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) error {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8*1024*1024))
+	if err != nil {
+		return fmt.Errorf("read request body: %w", err)
+	}
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" {
+		if allowEmpty {
+			return nil
+		}
+		return fmt.Errorf("request body is required")
+	}
+	if err := json.Unmarshal([]byte(trimmed), dst); err != nil {
+		return fmt.Errorf("invalid JSON body: %w", err)
+	}
+	return nil
+}
+
+func mapStoreError(err error) int {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, store.ErrInvalidID), errors.Is(err, store.ErrInvalidArtifact):
+		return http.StatusBadRequest
+	case errors.Is(err, store.ErrRevisionConflict):
+		return http.StatusConflict
+	default:
+		return http.StatusBadRequest
+	}
+}
+
+// --- System & Catalog Handlers ---
+
+// SystemStatusResponse is returned by GET /api/system/status.
+type SystemStatusResponse struct {
+	HomeDir           string                                    `json:"home_dir"`
+	ActiveProfileSet  string                                    `json:"active_profile_set"`
+	DefaultAutonomy   string                                    `json:"default_autonomy"`
+	ProfileSets       map[string]map[string]config.ModelProfile `json:"profile_sets"`
+	DefaultScratchDir string                                    `json:"default_scratch_dir"`
+	Doctor            engine.SystemDoctorReport                 `json:"doctor"`
+	Models            []adapter.ModelInfo                       `json:"models"`
+	ModelsByBackend   map[string][]adapter.ModelInfo            `json:"models_by_backend"`
+	Quota             *adapter.QuotaSnapshot                    `json:"quota,omitempty"`
+	Quotas            map[string]*adapter.QuotaSnapshot         `json:"quotas,omitempty"`
+}
+
+func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	ws := s.eng.Workspace()
+	activePS := ws.EffectiveProfileSet("")
+	profileSets := copyProfileSets(ws)
+
+	doc, _ := s.eng.Doctor(ctx)
+	if doc.Backends == nil {
+		doc.Backends = []adapter.BackendHealth{}
+	}
+
+	readyByBackend := make(map[string]bool, len(doc.Backends))
+	for _, bh := range doc.Backends {
+		readyByBackend[strings.ToLower(bh.Backend)] = bh.Ready
+	}
+
+	models := []adapter.ModelInfo{}
+	modelsByBackend := make(map[string][]adapter.ModelInfo)
+	for _, ad := range s.eng.ListAdapters() {
+		name := strings.ToLower(ad.Name())
+		mCtx, mCancel := context.WithTimeout(ctx, 4*time.Second)
+		list, err := ad.ListModels(mCtx)
+		mCancel()
+		if err != nil || list == nil {
+			list = []adapter.ModelInfo{}
+		}
+		modelsByBackend[name] = list
+		models = append(models, list...)
+	}
+
+	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	primaryQuota, allQuotas := s.getQuotaSnapshots(ctx, activePS, profileSets, readyByBackend, refresh)
+
+	writeJSON(w, http.StatusOK, SystemStatusResponse{
+		HomeDir:           ws.HomeDir,
+		ActiveProfileSet:  activePS,
+		DefaultAutonomy:   string(ws.EffectiveDefaultAutonomy()),
+		ProfileSets:       profileSets,
+		DefaultScratchDir: ws.EffectiveScratchDir(),
+		Doctor:            doc,
+		Models:            models,
+		ModelsByBackend:   modelsByBackend,
+		Quota:             primaryQuota,
+		Quotas:            allQuotas,
+	})
+}
+
+func (s *Server) getQuotaSnapshots(
+	ctx context.Context,
+	activePS string,
+	profileSets map[string]map[string]config.ModelProfile,
+	readyByBackend map[string]bool,
+	forceRefresh bool,
+) (*adapter.QuotaSnapshot, map[string]*adapter.QuotaSnapshot) {
+	s.quotaMu.Lock()
+	defer s.quotaMu.Unlock()
+
+	if !forceRefresh && !s.quotaCache.fetchedAt.IsZero() && time.Since(s.quotaCache.fetchedAt) < s.quotaCacheTTL {
+		return s.quotaCache.primary, s.quotaCache.quotas
+	}
+
+	quotas := make(map[string]*adapter.QuotaSnapshot)
+	var qMu sync.Mutex
+	var qWG sync.WaitGroup
+	for _, ad := range s.eng.ListAdapters() {
+		name := strings.ToLower(ad.Name())
+		// Skip querying unready external binaries to keep status fast, except mock or ready adapters.
+		if ready, known := readyByBackend[name]; known && !ready && name != "mock" {
+			continue
+		}
+		qWG.Add(1)
+		go func(ad adapter.BackendAdapter, name string) {
+			defer qWG.Done()
+			qCtx, qCancel := context.WithTimeout(ctx, 6*time.Second)
+			snap, err := ad.QueryQuota(qCtx)
+			qCancel()
+			if err == nil && snap != nil {
+				qMu.Lock()
+				quotas[name] = snap
+				qMu.Unlock()
+			}
+		}(ad, name)
+	}
+	qWG.Wait()
+
+	var primary *adapter.QuotaSnapshot
+	if tiers, ok := profileSets[activePS]; ok {
+		for _, tierName := range []string{"frontier", "coder", "reasoning", "fast"} {
+			if prof, exists := tiers[tierName]; exists {
+				if q, has := quotas[strings.ToLower(prof.Backend)]; has && q != nil {
+					primary = q
+					break
+				}
+			}
+		}
+	}
+	if primary == nil {
+		if q, ok := quotas["agy"]; ok && q != nil {
+			primary = q
+		}
+	}
+	if primary == nil {
+		names := make([]string, 0, len(quotas))
+		for k := range quotas {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		for _, k := range names {
+			if quotas[k] != nil {
+				primary = quotas[k]
+				break
+			}
+		}
+	}
+
+	s.quotaCache = quotaCacheState{
+		fetchedAt: time.Now(),
+		quotas:    quotas,
+		primary:   primary,
+	}
+	return primary, quotas
+}
+
+func copyProfileSets(ws *config.Workspace) map[string]map[string]config.ModelProfile {
+	// Read safely after Reload or snapshot
+	out := make(map[string]map[string]config.ModelProfile, len(ws.Harness.ProfileSets))
+	for ps, tiers := range ws.Harness.ProfileSets {
+		tm := make(map[string]config.ModelProfile, len(tiers))
+		for t, prof := range tiers {
+			tm[t] = prof
+		}
+		out[ps] = tm
+	}
+	return out
+}
+
+func (s *Server) handleSetProfileSet(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ProfileSet string `json:"profile_set"`
+		Scope      string `json:"scope"` // "local" (default) | "harness"
+	}
+	if err := decodeJSONBody(w, r, &req, false); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ps := strings.TrimSpace(req.ProfileSet)
+	if ps == "" {
+		writeJSONError(w, http.StatusBadRequest, "profile_set is required")
+		return
+	}
+
+	ws := s.eng.Workspace()
+	profileSets := copyProfileSets(ws)
+	if _, exists := profileSets[ps]; !exists {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("unknown profile_set %q", ps))
+		return
+	}
+
+	if strings.EqualFold(strings.TrimSpace(req.Scope), "harness") {
+		hCfg := ws.Harness
+		hCfg.DefaultProfileSet = ps
+		if err := ws.SaveHarnessConfig(hCfg); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if ws.Local.DefaultProfileSet != "" {
+			lCfg := ws.Local
+			lCfg.DefaultProfileSet = ps
+			if err := ws.SaveLocalConfig(lCfg); err != nil {
+				writeJSONError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+	} else {
+		lCfg := ws.Local
+		lCfg.DefaultProfileSet = ps
+		if err := ws.SaveLocalConfig(lCfg); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	if err := ws.Reload(); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"active_profile_set": ws.EffectiveProfileSet(""),
+		"profile_sets":       copyProfileSets(ws),
+	})
+}
+
+func (s *Server) handleSetSystemAutonomy(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		DefaultAutonomy string `json:"default_autonomy"`
+		Autonomy        string `json:"autonomy"`
+		Scope           string `json:"scope"` // "local" (default) | "harness"
+	}
+	if err := decodeJSONBody(w, r, &req, false); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	raw := strings.TrimSpace(req.DefaultAutonomy)
+	if raw == "" {
+		raw = strings.TrimSpace(req.Autonomy)
+	}
+	if raw == "" || !config.IsValidAutonomyMode(raw) {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid default_autonomy %q (expected full-access, full-auto, workspace-auto, or supervised)", raw))
+		return
+	}
+	norm := config.NormalizeAutonomyMode(raw)
+
+	ws := s.eng.Workspace()
+	if strings.EqualFold(strings.TrimSpace(req.Scope), "harness") {
+		hCfg := ws.Harness
+		hCfg.DefaultAutonomy = norm
+		if err := ws.SaveHarnessConfig(hCfg); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if ws.Local.DefaultAutonomy != "" {
+			lCfg := ws.Local
+			lCfg.DefaultAutonomy = norm
+			if err := ws.SaveLocalConfig(lCfg); err != nil {
+				writeJSONError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+	} else {
+		lCfg := ws.Local
+		lCfg.DefaultAutonomy = norm
+		if err := ws.SaveLocalConfig(lCfg); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	if err := ws.Reload(); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"default_autonomy": string(ws.EffectiveDefaultAutonomy()),
+	})
+}
+
+// PersonaCatalogItem includes raw disk Markdown+Frontmatter alongside parsed Persona fields for the UI editor.
+type PersonaCatalogItem struct {
+	config.Persona
+	RawContent string `json:"raw_content"`
+}
+
+// SkillCatalogItem includes raw SKILL.md Markdown+Frontmatter alongside parsed Skill fields.
+type SkillCatalogItem struct {
+	config.Skill
+	RawContent string `json:"raw_content"`
+}
+
+// TeamCatalogItem includes raw YAML and computed Adjacency map alongside parsed Team fields.
+type TeamCatalogItem struct {
+	config.Team
+	Adjacency  map[string][]string `json:"adjacency"`
+	RawContent string              `json:"raw_content"`
+}
+
+func (s *Server) handleGetCatalog(w http.ResponseWriter, _ *http.Request) {
+	ws := s.eng.Workspace()
+	personas := ws.ListPersonas()
+	skills := ws.ListSkills()
+	teams := ws.ListTeams()
+
+	personaItems := make([]PersonaCatalogItem, 0, len(personas))
+	for _, p := range personas {
+		raw, _ := os.ReadFile(p.FilePath)
+		personaItems = append(personaItems, PersonaCatalogItem{
+			Persona:    *p,
+			RawContent: string(raw),
+		})
+	}
+
+	skillItems := make([]SkillCatalogItem, 0, len(skills))
+	for _, sk := range skills {
+		raw, _ := os.ReadFile(sk.FilePath)
+		skillItems = append(skillItems, SkillCatalogItem{
+			Skill:      *sk,
+			RawContent: string(raw),
+		})
+	}
+
+	teamItems := make([]TeamCatalogItem, 0, len(teams))
+	for _, tm := range teams {
+		raw, _ := os.ReadFile(tm.FilePath)
+		adj, _ := tm.Adjacency()
+		if adj == nil {
+			adj = map[string][]string{}
+		}
+		teamItems = append(teamItems, TeamCatalogItem{
+			Team:       *tm,
+			Adjacency:  adj,
+			RawContent: string(raw),
+		})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"active_profile_set": ws.EffectiveProfileSet(""),
+		"default_autonomy":   string(ws.EffectiveDefaultAutonomy()),
+		"profile_sets":       copyProfileSets(ws),
+		"personas":           personaItems,
+		"skills":             skillItems,
+		"teams":              teamItems,
+	})
+}
+
+func (s *Server) handleUpsertCatalog(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Kind    string `json:"kind"`
+		ID      string `json:"id"`
+		Content string `json:"content"`
+	}
+	if err := decodeJSONBody(w, r, &req, false); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ws := s.eng.Workspace()
+	savedPath, err := ws.UpsertEntity(req.Kind, strings.TrimSpace(req.ID), req.Content)
+	if err != nil {
+		var verr *config.ValidationError
+		if errors.As(err, &verr) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error":  err.Error(),
+				"issues": verr.Issues,
+			})
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if err := ws.Reload(); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	issues := ws.ValidateReport()
+	if issues == nil {
+		issues = []config.ValidationIssue{}
+	}
+	canonicalKind, _ := config.NormalizeEntityKind(req.Kind)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "saved",
+		"kind":   canonicalKind,
+		"id":     strings.TrimSpace(req.ID),
+		"path":   savedPath,
+		"issues": issues,
+	})
+}
+
+func (s *Server) handleValidateCatalog(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Kind    string `json:"kind"`
+		ID      string `json:"id"`
+		Content string `json:"content"`
+	}
+	if err := decodeJSONBody(w, r, &req, true); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ws := s.eng.Workspace()
+
+	// If no draft entity was submitted, validate the current $HARNESS_HOME workspace.
+	if strings.TrimSpace(req.Kind) == "" && strings.TrimSpace(req.Content) == "" {
+		issues := ws.ValidateReport()
+		if issues == nil {
+			issues = []config.ValidationIssue{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"valid":  len(issues) == 0,
+			"issues": issues,
+		})
+		return
+	}
+
+	// Validate draft entity in an isolated temporary clone of config files without modifying disk.
+	issues, err := validateDraftInTempWorkspace(ws.HomeDir, req.Kind, strings.TrimSpace(req.ID), req.Content)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"valid": false,
+			"issues": []config.ValidationIssue{
+				{
+					EntityKind: req.Kind,
+					EntityID:   strings.TrimSpace(req.ID),
+					Message:    err.Error(),
+				},
+			},
+		})
+		return
+	}
+	if issues == nil {
+		issues = []config.ValidationIssue{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"valid":  len(issues) == 0,
+		"issues": issues,
+	})
+}
+
+func validateDraftInTempWorkspace(srcHome, kind, id, content string) ([]config.ValidationIssue, error) {
+	tmpHome, err := os.MkdirTemp("", "harness-validate-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpHome)
+
+	for _, rel := range []string{"harness.yaml", "local.yaml", "personas", "skills", "teams"} {
+		src := filepath.Join(srcHome, rel)
+		info, sErr := os.Stat(src)
+		if sErr != nil {
+			continue
+		}
+		dst := filepath.Join(tmpHome, rel)
+		if !info.IsDir() {
+			data, rErr := os.ReadFile(src)
+			if rErr == nil {
+				_ = os.WriteFile(dst, data, 0o644)
+			}
+			continue
+		}
+		_ = filepath.WalkDir(src, func(p string, d fs.DirEntry, wErr error) error {
+			if wErr != nil {
+				return nil
+			}
+			subRel, rErr := filepath.Rel(src, p)
+			if rErr != nil {
+				return nil
+			}
+			target := filepath.Join(dst, subRel)
+			if d.IsDir() {
+				return os.MkdirAll(target, 0o755)
+			}
+			data, rErr := os.ReadFile(p)
+			if rErr == nil {
+				_ = os.MkdirAll(filepath.Dir(target), 0o755)
+				_ = os.WriteFile(target, data, 0o644)
+			}
+			return nil
+		})
+	}
+
+	tmpWS, err := config.Load(tmpHome)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tmpWS.UpsertEntity(kind, id, content); err != nil {
+		var verr *config.ValidationError
+		if errors.As(err, &verr) {
+			return verr.Issues, nil
+		}
+		return nil, err
+	}
+	return tmpWS.ValidateReport(), nil
+}
+
+// --- Single Chat Handlers ---
+
+// ChatDetailResponse embeds store.ChatRecord and appends live active status + event history.
+type ChatDetailResponse struct {
+	store.ChatRecord
+	Active bool          `json:"active"`
+	Events []store.Event `json:"events"`
+}
+
+func (s *Server) handleListChats(w http.ResponseWriter, _ *http.Request) {
+	chats, err := s.eng.Store().ListChats()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if chats == nil {
+		chats = []store.ChatRecord{}
+	}
+	writeJSON(w, http.StatusOK, chats)
+}
+
+func (s *Server) handleCreateChat(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Title      string   `json:"title"`
+		Cwd        string   `json:"cwd"`
+		ProfileSet string   `json:"profile_set"`
+		Tier       string   `json:"tier"`
+		Backend    string   `json:"backend"`
+		Model      string   `json:"model"`
+		Effort     string   `json:"effort"`
+		PersonaID  string   `json:"persona_id"`
+		Skills     []string `json:"skills"`
+		Autonomy   string   `json:"autonomy"`
+	}
+	if err := decodeJSONBody(w, r, &req, true); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	chat, err := s.eng.CreateChat(r.Context(), engine.CreateChatParams{
+		Title:      req.Title,
+		Cwd:        req.Cwd,
+		ProfileSet: req.ProfileSet,
+		Tier:       req.Tier,
+		Backend:    req.Backend,
+		Model:      req.Model,
+		Effort:     req.Effort,
+		PersonaID:  req.PersonaID,
+		Skills:     req.Skills,
+		Autonomy:   req.Autonomy,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, chat)
+}
+
+func (s *Server) handleGetChat(w http.ResponseWriter, r *http.Request) {
+	chatID := r.PathValue("id")
+	chat, err := s.eng.Store().GetChat(chatID)
+	if err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	events, err := s.eng.Store().ReadChatEvents(chatID, 0)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if events == nil {
+		events = []store.Event{}
+	}
+	writeJSON(w, http.StatusOK, ChatDetailResponse{
+		ChatRecord: *chat,
+		Active:     s.isChatActive(chatID),
+		Events:     events,
+	})
+}
+
+func (s *Server) handleDeleteChat(w http.ResponseWriter, r *http.Request) {
+	chatID := r.PathValue("id")
+	if _, err := s.eng.Store().GetChat(chatID); err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	_ = s.eng.CancelChatTurn(r.Context(), chatID)
+	if err := s.eng.Store().DeleteChat(chatID); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "id": chatID})
+}
+
+func (s *Server) handleSendChatMessage(w http.ResponseWriter, r *http.Request) {
+	chatID := r.PathValue("id")
+	if _, err := s.eng.Store().GetChat(chatID); err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	var req struct {
+		Text    string `json:"text"`
+		Message string `json:"message"`
+	}
+	if err := decodeJSONBody(w, r, &req, false); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	text := strings.TrimSpace(req.Text)
+	if text == "" {
+		text = strings.TrimSpace(req.Message)
+	}
+	if text == "" {
+		writeJSONError(w, http.StatusBadRequest, "text must not be empty")
+		return
+	}
+
+	s.markChatActive(chatID, 1)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer s.markChatActive(chatID, -1)
+		res, err := s.eng.SendChatMessage(s.bgCtx, chatID, text)
+		// If SendChatMessage failed before PromptTurn emitted turn_failed, emit turn_failed so SSE subscribers see it.
+		if err != nil && res == nil {
+			_, _ = s.eng.Store().AppendChatEvent(chatID, "turn_failed", "assistant", map[string]string{"error": err.Error()})
+		}
+	}()
+
+	writeJSON(w, http.StatusAccepted, map[string]string{
+		"status":  "accepted",
+		"chat_id": chatID,
+	})
+}
+
+func (s *Server) handleSwitchChatModel(w http.ResponseWriter, r *http.Request) {
+	chatID := r.PathValue("id")
+	var req struct {
+		ProfileSet string    `json:"profile_set"`
+		Tier       string    `json:"tier"`
+		Backend    string    `json:"backend"`
+		Model      string    `json:"model"`
+		Effort     string    `json:"effort"`
+		PersonaID  *string   `json:"persona_id"`
+		Skills     *[]string `json:"skills"`
+		Autonomy   string    `json:"autonomy"`
+	}
+	if err := decodeJSONBody(w, r, &req, false); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	updated, err := s.eng.SwitchChatModel(r.Context(), chatID, engine.SwitchChatModelParams{
+		ProfileSet: req.ProfileSet,
+		Tier:       req.Tier,
+		Backend:    req.Backend,
+		Model:      req.Model,
+		Effort:     req.Effort,
+		PersonaID:  req.PersonaID,
+		Skills:     req.Skills,
+		Autonomy:   req.Autonomy,
+	})
+	if err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleCancelChatTurn(w http.ResponseWriter, r *http.Request) {
+	chatID := r.PathValue("id")
+	if _, err := s.eng.Store().GetChat(chatID); err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	if err := s.eng.CancelChatTurn(r.Context(), chatID); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "cancelled", "chat_id": chatID})
+}
+
+func (s *Server) handleResolveChatPermission(w http.ResponseWriter, r *http.Request) {
+	chatID := r.PathValue("id")
+	reqID := r.PathValue("reqID")
+	var req struct {
+		Allow bool `json:"allow"`
+	}
+	if err := decodeJSONBody(w, r, &req, false); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.eng.ResolveChatPermission(r.Context(), chatID, reqID, req.Allow); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":     "resolved",
+		"request_id": reqID,
+		"allow":      req.Allow,
+	})
+}
+
+func (s *Server) handlePromoteChat(w http.ResponseWriter, r *http.Request) {
+	chatID := r.PathValue("id")
+	var req struct {
+		TeamID          string                            `json:"team_id"`
+		Goal            string                            `json:"goal"`
+		Cwd             string                            `json:"cwd"`
+		ProfileSet      string                            `json:"profile_set"`
+		Unattended      *bool                             `json:"unattended"`
+		Autonomy        string                            `json:"autonomy"`
+		MemberOverrides map[string]store.RunMemberOverride `json:"member_overrides"`
+	}
+	if err := decodeJSONBody(w, r, &req, false); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(req.TeamID) == "" {
+		writeJSONError(w, http.StatusBadRequest, "team_id is required")
+		return
+	}
+	runRec, err := s.eng.PromoteChatToTeam(s.bgCtx, engine.PromoteChatParams{
+		ChatID:          chatID,
+		TeamID:          req.TeamID,
+		Goal:            req.Goal,
+		Cwd:             req.Cwd,
+		ProfileSet:      req.ProfileSet,
+		Unattended:      req.Unattended,
+		Autonomy:        req.Autonomy,
+		MemberOverrides: req.MemberOverrides,
+	})
+	if err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, runRec)
+}
+
+// --- Team Runs Handlers ---
+
+// RunDetailResponse embeds store.RunRecord and includes the run's board artifacts list.
+type RunDetailResponse struct {
+	store.RunRecord
+	Artifacts []store.ArtifactMeta `json:"artifacts"`
+}
+
+func (s *Server) handleListRuns(w http.ResponseWriter, _ *http.Request) {
+	runs, err := s.eng.Store().ListRuns()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if runs == nil {
+		runs = []store.RunRecord{}
+	}
+	writeJSON(w, http.StatusOK, runs)
+}
+
+func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TeamID          string                            `json:"team_id"`
+		Goal            string                            `json:"goal"`
+		Cwd             string                            `json:"cwd"`
+		ProfileSet      string                            `json:"profile_set"`
+		Unattended      *bool                             `json:"unattended"`
+		Autonomy        string                            `json:"autonomy"`
+		MemberOverrides map[string]store.RunMemberOverride `json:"member_overrides"`
+		MaxWallTime     string                            `json:"max_wall_time"`
+		MaxTotalTurns   int                               `json:"max_total_turns"`
+	}
+	if err := decodeJSONBody(w, r, &req, false); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	runRec, err := s.eng.StartRun(s.bgCtx, engine.StartRunParams{
+		TeamID:          req.TeamID,
+		Goal:            req.Goal,
+		Cwd:             req.Cwd,
+		ProfileSet:      req.ProfileSet,
+		Unattended:      req.Unattended,
+		Autonomy:        req.Autonomy,
+		MemberOverrides: req.MemberOverrides,
+		MaxWallTime:     req.MaxWallTime,
+		MaxTotalTurns:   req.MaxTotalTurns,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, runRec)
+}
+
+func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("id")
+	rec, err := s.eng.Store().GetRun(runID)
+	if err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	artifacts, err := s.eng.Store().ListArtifacts(runID)
+	if err != nil || artifacts == nil {
+		artifacts = []store.ArtifactMeta{}
+	}
+	writeJSON(w, http.StatusOK, RunDetailResponse{
+		RunRecord: *rec,
+		Artifacts: artifacts,
+	})
+}
+
+func (s *Server) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("id")
+	if _, err := s.eng.Store().GetRun(runID); err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	_ = s.eng.StopRun(r.Context(), runID)
+	if err := s.eng.Store().DeleteRun(runID); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "id": runID})
+}
+
+func (s *Server) handleSendRunMessage(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("id")
+	var req struct {
+		TargetAgentID string `json:"target_agent_id"`
+		To            string `json:"to"`
+		AgentID       string `json:"agent_id"`
+		Text          string `json:"text"`
+		Message       string `json:"message"`
+		Interrupt     bool   `json:"interrupt"`
+	}
+	if err := decodeJSONBody(w, r, &req, false); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	target := strings.TrimSpace(req.TargetAgentID)
+	if target == "" {
+		target = strings.TrimSpace(req.To)
+	}
+	if target == "" {
+		target = strings.TrimSpace(req.AgentID)
+	}
+	text := strings.TrimSpace(req.Text)
+	if text == "" {
+		text = strings.TrimSpace(req.Message)
+	}
+	if err := s.eng.SendUserMessage(s.bgCtx, runID, target, text, req.Interrupt); err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	rec, _ := s.eng.Store().GetRun(runID)
+	resolvedTarget := target
+	if resolvedTarget == "" && rec != nil {
+		resolvedTarget = rec.EntryAgentID
+	}
+	runStatus := ""
+	if rec != nil {
+		runStatus = string(rec.Status)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":          "queued",
+		"run_id":          runID,
+		"target_agent_id": resolvedTarget,
+		"run_status":      runStatus,
+	})
+}
+
+func (s *Server) handlePauseRun(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("id")
+	rec, err := s.eng.PauseRun(r.Context(), runID)
+	if err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleResumeRun(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("id")
+	var req struct {
+		ProfileSet string `json:"profile_set"`
+	}
+	if err := decodeJSONBody(w, r, &req, true); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rec, err := s.eng.ResumeRun(s.bgCtx, runID, req.ProfileSet)
+	if err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleWrapUpRun(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("id")
+	if err := s.eng.WrapUpNow(r.Context(), runID); err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	rec, err := s.eng.Store().GetRun(runID)
+	if err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleStopRun(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("id")
+	if err := s.eng.StopRun(r.Context(), runID); err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	rec, err := s.eng.Store().GetRun(runID)
+	if err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleSetRunAutonomy(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("id")
+	var req struct {
+		Autonomy string `json:"autonomy"`
+		AgentID  string `json:"agent_id"`
+	}
+	if err := decodeJSONBody(w, r, &req, false); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rec, err := s.eng.SetRunAutonomy(r.Context(), runID, req.AgentID, req.Autonomy)
+	if err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleUpdateRunMember(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("id")
+	agentID := r.PathValue("agentID")
+	var patch store.RunMemberOverride
+	if err := decodeJSONBody(w, r, &patch, false); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rec, err := s.eng.UpdateRunMember(r.Context(), runID, agentID, patch)
+	if err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleResolveRunPermission(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("id")
+	reqID := r.PathValue("reqID")
+	var req struct {
+		AgentID string `json:"agent_id"`
+		Allow   bool   `json:"allow"`
+	}
+	if err := decodeJSONBody(w, r, &req, false); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	agentID := strings.TrimSpace(req.AgentID)
+	if agentID == "" {
+		// Auto-resolve agent_id from run events if caller omitted it.
+		if events, err := s.eng.Store().ReadRunEvents(runID, 0); err == nil {
+			for i := len(events) - 1; i >= 0; i-- {
+				if events[i].Type == "permission_requested" {
+					var perm adapter.PermissionRequest
+					if json.Unmarshal(events[i].Payload, &perm) == nil && perm.RequestID == reqID {
+						agentID = events[i].AgentID
+						break
+					}
+				}
+			}
+		}
+	}
+	if agentID == "" {
+		writeJSONError(w, http.StatusBadRequest, "agent_id could not be determined for permission request")
+		return
+	}
+
+	if err := s.eng.ResolveRunPermission(r.Context(), runID, agentID, reqID, req.Allow); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":     "resolved",
+		"run_id":     runID,
+		"agent_id":   agentID,
+		"request_id": reqID,
+		"allow":      req.Allow,
+	})
+}
+
+func (s *Server) handleListRunArtifacts(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("id")
+	if _, err := s.eng.Store().GetRun(runID); err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	artifacts, err := s.eng.Store().ListArtifacts(runID)
+	if err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	if artifacts == nil {
+		artifacts = []store.ArtifactMeta{}
+	}
+	writeJSON(w, http.StatusOK, artifacts)
+}
+
+func (s *Server) handleGetRunArtifact(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("id")
+	name := r.PathValue("name")
+	if _, err := s.eng.Store().GetRun(runID); err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	art, err := s.eng.Store().ReadArtifact(runID, name)
+	if err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+
+	if r.URL.Query().Get("download") == "1" || strings.EqualFold(r.URL.Query().Get("download"), "true") {
+		safeName := strings.NewReplacer(`"`, "", "\r", "", "\n", "").Replace(art.Name)
+		contentType := "text/plain; charset=utf-8"
+		if strings.HasSuffix(strings.ToLower(safeName), ".md") {
+			contentType = "text/markdown; charset=utf-8"
+		} else if strings.HasSuffix(strings.ToLower(safeName), ".json") {
+			contentType = "application/json; charset=utf-8"
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, art.Content)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, art)
+}

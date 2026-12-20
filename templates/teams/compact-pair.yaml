@@ -1,0 +1,44 @@
+id: compact-pair
+name: "Компактная инженерная двойка"
+description: "Быстрая и бережная к подписочной квоте пара из прагматичного разработчика и строгого ревьюера для небольших фич, багфиксов и точечного рефакторинга."
+
+entry: coder
+
+topology:
+  mode: directed
+  edges:
+    - coder <-> reviewer
+
+defaults:
+  autonomy: workspace-auto
+  unattended: false
+  stop_condition: on_complete
+  budgets:
+    max_wall_time: 25m
+    max_total_turns: 12
+    max_tool_calls: 160
+    min_quota_remaining_pct: 10
+    wrapup_reserve_time: 3m
+    wrapup_reserve_turns: 1
+    max_concurrency: 1
+    max_active_processes: 2
+    max_unproductive_pairs: 3
+
+members:
+  - id: coder
+    persona: pragmatic-coder
+    tier: coder
+    session_scope: persistent
+    workspace_mode: shared
+    workspace_access: readwrite
+    can_complete: true
+    skills: []
+
+  - id: reviewer
+    persona: critic-architecture
+    tier: reasoning
+    session_scope: persistent
+    workspace_mode: shared
+    workspace_access: readonly
+    can_complete: false
+    skills: []

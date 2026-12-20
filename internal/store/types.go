@@ -1,0 +1,167 @@
+package store
+
+import (
+	"encoding/json"
+	"errors"
+	"time"
+)
+
+var (
+	ErrNotFound         = errors.New("record not found")
+	ErrRevisionConflict = errors.New("artifact revision conflict")
+	ErrInvalidID        = errors.New("invalid identifier")
+	ErrInvalidArtifact  = errors.New("invalid artifact name")
+)
+
+// RunStatus enumerates the lifecycle states of a Team Run.
+type RunStatus string
+
+const (
+	RunStatusRunning           RunStatus = "running"
+	RunStatusPaused            RunStatus = "paused"
+	RunStatusPausedQuota       RunStatus = "paused_quota"
+	RunStatusPausedInterrupted RunStatus = "paused_interrupted"
+	RunStatusWaitingUser       RunStatus = "waiting_user"
+	RunStatusWrappingUp        RunStatus = "wrapping_up"
+	RunStatusCompleted         RunStatus = "completed"
+	RunStatusFailed            RunStatus = "failed"
+	RunStatusStopped           RunStatus = "stopped"
+)
+
+// IsTerminal reports whether the run has permanently finished.
+func (s RunStatus) IsTerminal() bool {
+	return s == RunStatusCompleted || s == RunStatusFailed || s == RunStatusStopped
+}
+
+// AgentLiveStatus enumerates the live status of a member inside a Team Run.
+const (
+	AgentStatusIdle            = "idle"
+	AgentStatusHibernated      = "hibernated"
+	AgentStatusThinking        = "thinking"
+	AgentStatusTool            = "tool"
+	AgentStatusWaitingApproval = "waiting_approval"
+	AgentStatusWaitingUser     = "waiting_user"
+)
+
+// Event is a single immutable entry in events.jsonl with monotonic 1-based Seq.
+type Event struct {
+	Seq       int64           `json:"seq"`
+	Timestamp time.Time       `json:"timestamp"`
+	Scope     string          `json:"scope,omitempty"`     // "chat" | "run"
+	TargetID  string          `json:"target_id,omitempty"` // chat_id or run_id
+	Type      string          `json:"type"`
+	AgentID   string          `json:"agent_id,omitempty"`
+	Payload   json.RawMessage `json:"payload,omitempty"`
+}
+
+// ChatRecord stores metadata for a Single Chat in state/chats/<chat_id>/chat.json.
+type ChatRecord struct {
+	ID                  string    `json:"id"`
+	Title               string    `json:"title"`
+	Pinned              bool      `json:"pinned"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
+	Cwd                 string    `json:"cwd"`
+	Backend             string    `json:"backend"`
+	Model               string    `json:"model"`
+	Effort              string    `json:"effort,omitempty"`
+	Tier                string    `json:"tier,omitempty"`
+	PersonaID           string    `json:"persona_id,omitempty"`
+	Skills              []string  `json:"skills,omitempty"`
+	Autonomy            string    `json:"autonomy,omitempty"`
+	ProviderSessionID   string    `json:"provider_session_id,omitempty"`
+	LastProviderBackend string    `json:"last_provider_backend,omitempty"`
+	TurnCount           int       `json:"turn_count"`
+	TotalToolCalls      int       `json:"total_tool_calls"`
+	PromotedRunIDs      []string  `json:"promoted_run_ids,omitempty"`
+}
+
+// AgentStateSnapshot persists per-agent runtime state in run.json for hibernation and crash recovery.
+type AgentStateSnapshot struct {
+	AgentID             string    `json:"agent_id"`
+	PersonaID           string    `json:"persona_id,omitempty"`
+	Backend             string    `json:"backend"`
+	Model               string    `json:"model"`
+	Effort              string    `json:"effort,omitempty"`
+	Autonomy            string    `json:"autonomy,omitempty"`
+	Status              string    `json:"status"`
+	CurrentTool         string    `json:"current_tool,omitempty"`
+	ProviderSessionID   string    `json:"provider_session_id,omitempty"`
+	LastProviderBackend string    `json:"last_provider_backend,omitempty"`
+	TurnsCompleted      int       `json:"turns_completed"`
+	TurnsInCurrentScope int       `json:"turns_in_current_scope"`
+	ToolCalls           int       `json:"tool_calls"`
+	WorktreePath        string    `json:"worktree_path,omitempty"`
+	WorktreeBranch      string    `json:"worktree_branch,omitempty"`
+	CanComplete         bool      `json:"can_complete,omitempty"`
+	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+// RunMemberOverride persists per-role overrides for persona, provider, model, effort, autonomy, and skills on a Team Run.
+type RunMemberOverride struct {
+	PersonaID string    `json:"persona_id,omitempty"`
+	Backend   string    `json:"backend,omitempty"`
+	Model     string    `json:"model,omitempty"`
+	Effort    string    `json:"effort,omitempty"`
+	Autonomy  string    `json:"autonomy,omitempty"`
+	Skills    *[]string `json:"skills,omitempty"`
+}
+
+// RunMetrics aggregates consumption and execution metrics for a Team Run.
+type RunMetrics struct {
+	TotalTurns     int      `json:"total_turns"`
+	TotalToolCalls int      `json:"total_tool_calls"`
+	InputTokens    int64    `json:"input_tokens"`
+	OutputTokens   int64    `json:"output_tokens"`
+	ThoughtTokens  int64    `json:"thought_tokens"`
+	TotalTokens    int64    `json:"total_tokens"`
+	WallTimeMs     int64    `json:"wall_time_ms"`
+	StartQuotaPct  *float64 `json:"start_quota_pct,omitempty"`
+	LastQuotaPct   *float64 `json:"last_quota_pct,omitempty"`
+}
+
+// RunRecord stores metadata and state for a Team Run in state/runs/<run_id>/run.json.
+type RunRecord struct {
+	ID                   string                        `json:"id"`
+	TeamID               string                        `json:"team_id"`
+	TeamName             string                        `json:"team_name,omitempty"`
+	EntryAgentID         string                        `json:"entry_agent_id"`
+	Goal                 string                        `json:"goal"`
+	OrchestratedByChat   bool                          `json:"orchestrated_by_chat,omitempty"`
+	SourceChatID         string                        `json:"source_chat_id,omitempty"`
+	ProfileSet           string                        `json:"profile_set,omitempty"`
+	Cwd                  string                        `json:"cwd"`
+	Unattended           bool                          `json:"unattended"`
+	Autonomy             string                        `json:"autonomy"`
+	MemberOverrides      map[string]RunMemberOverride  `json:"member_overrides,omitempty"`
+	StopCondition        string                        `json:"stop_condition"`
+	MaxWallTime          string                        `json:"max_wall_time,omitempty"`
+	MaxTotalTurns        int                           `json:"max_total_turns,omitempty"`
+	Status               RunStatus                     `json:"status"`
+	PauseReason          string                        `json:"pause_reason,omitempty"`
+	CompletionStatus     string                        `json:"completion_status,omitempty"`
+	FinalSummary         string                        `json:"final_summary,omitempty"`
+	RecommendedArtifacts []string                      `json:"recommended_artifacts,omitempty"`
+	CreatedAt            time.Time                     `json:"created_at"`
+	StartedAt            time.Time                     `json:"started_at"`
+	UpdatedAt            time.Time                     `json:"updated_at"`
+	CompletedAt          *time.Time                    `json:"completed_at,omitempty"`
+	Agents               map[string]AgentStateSnapshot `json:"agents"`
+	Metrics              RunMetrics                    `json:"metrics"`
+}
+
+// ArtifactMeta stores revision and summary metadata for an artifact on a Run's board.
+type ArtifactMeta struct {
+	Name      string    `json:"name"`
+	Summary   string    `json:"summary"`
+	Revision  int       `json:"revision"`
+	Author    string    `json:"author,omitempty"`
+	SizeBytes int       `json:"size_bytes"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// Artifact bundles metadata and markdown/text content.
+type Artifact struct {
+	ArtifactMeta
+	Content string `json:"content"`
+}

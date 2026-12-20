@@ -1,0 +1,10 @@
+# Гарантия LF-переводов строк при Git-синхронизации ~/.harness между WSL2, Linux и macOS.
+# Защищает bash/python-скрипты скиллов и YAML/Markdown-конфиги от поломки из-за CRLF.
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.json text eol=lf
+*.env* text eol=lf

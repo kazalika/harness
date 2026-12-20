@@ -1,0 +1,66 @@
+id: universal-council
+name: "Универсальный аналитический и архитектурный совет"
+description: "Команда для не-кодовых, исследовательских, продуктовых, дизайн- и архитектурных задач: структурированный сбор фактов, сравнение альтернатив и стресс-тест рисков."
+
+entry: lead
+
+topology:
+  mode: directed
+  edges:
+    - lead <-> analyst
+    - lead <-> architect
+    - lead <-> critic
+    - analyst <-> architect
+    - architect <-> critic
+
+defaults:
+  autonomy: workspace-auto
+  unattended: false
+  stop_condition: on_complete
+  budgets:
+    max_wall_time: 40m
+    max_total_turns: 20
+    max_tool_calls: 240
+    min_quota_remaining_pct: 10
+    wrapup_reserve_time: 5m
+    wrapup_reserve_turns: 2
+    max_concurrency: 2
+    max_active_processes: 2
+    max_unproductive_pairs: 3
+
+members:
+  - id: lead
+    persona: product-lead
+    tier: reasoning
+    session_scope: persistent
+    workspace_mode: shared
+    workspace_access: readonly
+    can_complete: true
+    skills: []
+
+  - id: analyst
+    persona: research-analyst
+    tier: reasoning
+    session_scope: persistent
+    workspace_mode: shared
+    workspace_access: readonly
+    can_complete: false
+    skills: []
+
+  - id: architect
+    persona: system-architect
+    tier: frontier
+    session_scope: persistent
+    workspace_mode: shared
+    workspace_access: readonly
+    can_complete: false
+    skills: []
+
+  - id: critic
+    persona: critic-security
+    tier: frontier
+    session_scope: persistent
+    workspace_mode: shared
+    workspace_access: readonly
+    can_complete: false
+    skills: []

@@ -1,0 +1,16 @@
+/bin/
+/dist/
+__pycache__/
+*.py[cod]
+
+.env
+.env.*
+local.env
+local.yaml
+session.token
+*.pem
+*.key
+*.p12
+*.crt
+.DS_Store
+coverage.out

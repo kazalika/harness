@@ -1,0 +1,59 @@
+id: overnight-autoresearch
+name: "Ночной поиск оптимизаций производительности"
+description: "Автономный научный цикл оптимизации: формулирует проверяемые гипотезы ускорения, замеряет их бенчмарками в изолированных git worktree и фильтрует кандидатов через ревью качества кода."
+
+entry: lead_researcher
+
+topology:
+  mode: directed
+  edges:
+    - lead_researcher <-> experimenter
+    - experimenter <-> quality_reviewer
+    - lead_researcher <-> quality_reviewer
+
+defaults:
+  autonomy: workspace-auto
+  unattended: true
+  stop_condition: timer
+  budgets:
+    max_wall_time: 6h
+    max_total_turns: 100
+    max_tool_calls: 1200
+    min_quota_remaining_pct: 10
+    wrapup_reserve_time: 10m
+    wrapup_reserve_turns: 3
+    max_concurrency: 2
+    max_active_processes: 2
+    max_unproductive_pairs: 4
+
+members:
+  - id: lead_researcher
+    persona: perf-lead
+    tier: reasoning
+    session_scope: reset_every_n_turns
+    reset_turns: 12
+    workspace_mode: shared
+    workspace_access: readonly
+    can_complete: true
+    skills:
+      - run-benchmarks
+
+  - id: experimenter
+    persona: perf-coder
+    tier: coder
+    session_scope: per_cycle
+    workspace_mode: worktree
+    workspace_access: readwrite
+    can_complete: false
+    skills:
+      - run-benchmarks
+      - git-worktree
+
+  - id: quality_reviewer
+    persona: critic-architecture
+    tier: frontier
+    session_scope: per_cycle
+    workspace_mode: shared
+    workspace_access: readonly
+    can_complete: false
+    skills: []

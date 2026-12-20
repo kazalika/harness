@@ -1,0 +1,33 @@
+const paths = {
+  pause: 'M8 5v14M16 5v14',
+  resume: 'M6 4l13 8-13 8z',
+  wrapup: 'M4 5l11 7-11 7zM19 5v14',
+  stop: 'M5 5h14v14H5z',
+  check: 'M4 12l5 5L20 6',
+  alert: 'M12 2a10 10 0 1 0 .01 0M12 7v6M12 17h.01',
+  question: 'M12 2a10 10 0 1 0 .01 0M9 9a3 3 0 1 1 4 3q-1 .5-1 2M12 17h.01',
+  search: 'M10 3a7 7 0 1 0 .01 0M15 15l6 6',
+  plus: 'M5 12h14M12 5v14',
+  down: 'M6 9l6 6 6-6',
+  send: 'M12 20V4M5 11l7-7 7 7',
+  bolt: 'M14 2L4 14h7l-1 8 10-12h-7z',
+  split: 'M3 4h18v16H3zM12 4v16',
+  stream: 'M4 6h16M4 12h12M4 18h16',
+  clock: 'M12 3a9 9 0 1 0 .01 0M12 7v5l3 2',
+  code: 'M7 7l-5 5 5 5M17 7l5 5-5 5M14 4l-4 16',
+  file: 'M5 3h9l5 5v13H5zM13 3v6h6M9 13h6M9 17h4',
+  nodes: 'M5 12h6V5h6m-6 7v7h6 M2 10h4v4H2z M17 3h4v4h-4z M17 17h4v4h-4z',
+  shield: 'M12 2l9 4v6q0 6-9 10-9-4-9-10V6z M8 12l3 3 5-6',
+  lockOpen: 'M5 10h14v11H5z M8 10V7a5 5 0 0 1 10 0 M12 14v3',
+  folder: 'M2 6q0-2 2-2h5l3 3h8q2 0 2 2v9q0 2-2 2H4q-2 0-2-2z M2 10h20',
+  chat: 'M3 4h18v13H9l-6 4z',
+  panel: 'M3 4h18v16H3z M9 4v16',
+  theme: 'M12 3a9 9 0 1 0 .01 0 M12 3v18',
+  files: 'M3 5h7l2 3h9v12H3z',
+  close: 'M6 6l12 12M6 18L18 6',
+  refresh: 'M21 4v6h-6 M3 20v-6h6 M4 9a9 9 0 0 1 17 1M3 14a9 9 0 0 0 17 1',
+  agent: 'M12 3a4 4 0 1 0 .01 0 M4 21v-2a8 6 0 0 1 16 0v2z',
+};
+export function icon(name) {
+  return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="${paths[name]}"/></svg>`;
+}
