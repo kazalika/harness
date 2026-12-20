@@ -871,14 +871,13 @@ textarea:focus {
 
 .chat-meta {
   display:flex;
+  flex-wrap:wrap;
   align-items:center;
   white-space:nowrap;
   overflow:hidden;
 }
-.chat-meta > span {overflow:hidden;text-overflow:ellipsis}
+.chat-meta > .badge {flex:none;max-width:100%;overflow:hidden;text-overflow:ellipsis}
 .chat-meta > span + span::before {content:'·';margin:0 7px;color:var(--text-dim)}
-.chat-meta .cwd-pill {border:0;padding:0;background:none}
-.chat-meta .cwd-pill:empty {display:none}
 
 .chat-title {
   white-space:nowrap;
@@ -1186,7 +1185,7 @@ textarea:focus {
   flex-wrap: wrap;
 }
 
-.run-composer .btn, .interrupt-label {
+.run-composer .btn {
   height: var(--ctrl-h-md);
 }
 
@@ -1210,6 +1209,12 @@ textarea:focus {
   color: var(--text-muted);
   cursor: pointer;
   user-select: none;
+}
+
+.interrupt-label input[type="checkbox"] {
+  flex:none;
+  width:14px;
+  height:14px;
 }
 
 .interrupt-label.disabled {
@@ -2148,12 +2153,17 @@ html.resizing,html.resizing * {cursor:col-resize !important;user-select:none !im
 
 .workspace-paths {
   display:flex;
+  flex-wrap:wrap;
+  max-height:3lh;
+  overflow:auto;
   min-width:0;
   gap:6px;
   font:var(--sm) var(--font-mono);
   color:var(--text-muted);
 }
 .workspace-paths > span {
+  flex:none;
+  max-width:100%;
   overflow:hidden;
   text-overflow:ellipsis;
   white-space:nowrap;
@@ -2164,4 +2174,5 @@ html.resizing,html.resizing * {cursor:col-resize !important;user-select:none !im
   padding-left:6px;
   color:var(--blue);
 }
+textarea[data-context-key] {min-height:64px}
 [data-context-key] + small {color:var(--text-muted);line-height:1.4}

@@ -342,8 +342,8 @@ function renderActiveChatView() {
           <span class="badge ${isFullAccess(curChatAutonomy) ? 'badge-full-access' : ''}" title="Текущий режим доступа">${escapeHTML(formatAutonomyBadge(curChatAutonomy))}</span>
           ${c.persona_id ? `<span class="badge badge-running">@${escapeHTML(c.persona_id)}</span>` : ''}
           ${skillsBadges}
-          ${workspacePaths(c)}
         </div>
+        ${workspacePaths(c)}
       </div>
 
       <div class="chat-controls">
