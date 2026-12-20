@@ -65,6 +65,9 @@ def seed_demo_state(tmp_home: Path) -> None:
     state_dir = tmp_home / "state"
 
     # 1. Primary Demo Single Chat (thoughts, tool calls, Markdown code+table, 3-button permission card)
+    project = tmp_home / "nebula-gateway"
+    project.mkdir(exist_ok=True)
+    (project / "demo.go").write_text("package demo\n" + "".join(f"// Line {i} <b>\n" for i in range(2, 120)), encoding="utf-8")
     chat_dir = state_dir / "chats" / DEMO_CHAT_ID
     write_json(
         chat_dir / "chat.json",
@@ -74,7 +77,7 @@ def seed_demo_state(tmp_home: Path) -> None:
             "pinned": True,
             "created_at": "2026-12-20T09:15:00Z",
             "updated_at": "2026-12-20T09:18:42Z",
-            "cwd": "~/projects/nebula-gateway",
+            "cwd": str(project),
             "backend": "agy",
             "model": "Gemini 4 Carbon",
             "effort": "high",
@@ -163,7 +166,7 @@ def seed_demo_state(tmp_home: Path) -> None:
             "target_id": DEMO_CHAT_ID,
             "type": "user_message",
             "payload": {
-                "text": "Запусти профилирование fan-out бенчмарка и сохрани heap-профиль в /tmp/sse-fanout.pprof."
+                "text": f"[demo.go]({project.as_uri()}/demo.go#L10-L25) Запусти профилирование fan-out бенчмарка и сохрани heap-профиль в /tmp/sse-fanout.pprof."
             },
         },
         {
@@ -207,6 +210,10 @@ def seed_demo_state(tmp_home: Path) -> None:
             },
         },
     ]
+    chat_events.append({
+        "seq": 9, "timestamp": "2026-12-20T09:18:15Z", "scope": "chat", "target_id": DEMO_CHAT_ID,
+        "type": "chat_spawned_run", "payload": {"run_id": DEMO_RUN_ID, "team_id": "feature-delivery"},
+    })
     write_jsonl(chat_dir / "events.jsonl", chat_events)
 
     # Secondary sidebar chat for realistic navigation list density
@@ -219,7 +226,7 @@ def seed_demo_state(tmp_home: Path) -> None:
             "pinned": False,
             "created_at": "2026-12-20T08:40:00Z",
             "updated_at": "2026-12-20T08:52:00Z",
-            "cwd": "~/projects/nebula-gateway",
+            "cwd": str(project),
             "backend": "codex",
             "model": "gpt-6.3-astra",
             "effort": "medium",
@@ -293,7 +300,7 @@ def seed_demo_state(tmp_home: Path) -> None:
             "goal": "Реализовать доску артефактов с CAS-ревизиями, строгим CSP и проверкой адаптивности Team Room. Проверить сохранение истории, доставку сообщений между участниками, управление правами и отображение состояний каждого агента. Подготовить отчёт с результатами тестирования на широких и компактных экранах и приложить снимки интерфейса.",
             "source_chat_id": DEMO_CHAT_ID,
             "profile_set": "hybrid-agy-codex",
-            "cwd": "~/projects/nebula-gateway",
+            "cwd": str(project),
             "unattended": False,
             "autonomy": "mixed",
             "stop_condition": "on_complete",
@@ -498,7 +505,7 @@ def seed_demo_state(tmp_home: Path) -> None:
         run_events.append({
             "seq": len(run_events) + 1, "timestamp": now_iso, "scope": "run",
             "target_id": DEMO_RUN_ID, "type": "message_queued", "agent_id": sender,
-            "payload": {"from": sender, "to": recipient, "summary": "Сверьте реализацию с архитектурой доски."},
+            "payload": {"from": sender, "to": recipient, "summary": f"Сверьте реализацию с архитектурой доски. {project.as_uri()}/demo.go#L10-L25"},
         })
     write_jsonl(run_dir / "events.jsonl", run_events)
 
@@ -732,13 +739,76 @@ def run_demo_audit(harness_bin: Path, out_dir: Path, wait_ms: int = 500, keep_te
                     )
                 )
 
+                def resize(key: str) -> None:
+                    handle = page.locator(f'[data-resize="{key}"]')
+                    handle.evaluate("el => Promise.all(el.parentElement.getAnimations().map(a => a.finished))")
+                    assert handle.evaluate("""el => {
+                        const style = getComputedStyle(el);
+                        return style.position !== 'static' && style.cursor === 'col-resize' &&
+                               style.touchAction === 'none' &&
+                               parseFloat(getComputedStyle(el, '::before').width) >= 1;
+                    }"""), key
+                    bounds = handle.bounding_box()
+                    x, y = bounds["x"] + 4, bounds["y"] + 50
+                    page.mouse.move(x, y)
+                    page.mouse.down()
+                    page.mouse.move(x - 44, y, steps=5)
+                    assert page.locator("html.resizing").count() == 1
+                    page.mouse.up()
+                    assert not page.locator("html.resizing").count()
+                    page.wait_for_function("key => Number(localStorage.getItem('harness.w.'+key)) > 0", arg=key)
+                    assert abs(handle.bounding_box()["x"] - bounds["x"]) > 24
+                    handle.dblclick()
+                    assert abs(handle.bounding_box()["x"] - bounds["x"]) < 2
+
+                page.wait_for_selector(".mini-sheet svg")
+                assert page.evaluate("""async () => {
+                    const {renderMarkdown} = await import('/static/markdown.js');
+                    const root = document.createElement('div');
+                    root.innerHTML = renderMarkdown(
+                        '`file:///tmp/demo.go#L2-L3` [Описание <b> & код](file:///tmp/second.go#L5) ' +
+                        '`cat file:///tmp/demo.go`'
+                    );
+                    const chips = root.querySelectorAll('.file-chip');
+                    return chips.length === 2 && chips[0].dataset.path === '/tmp/demo.go' &&
+                           chips[0].dataset.start === '2' && chips[0].dataset.end === '3' &&
+                           chips[1].textContent === '§ Описание <b> & код' && !root.querySelector('b') &&
+                           root.querySelector('code').textContent === 'cat file:///tmp/demo.go';
+                }""")
+                page.click(".file-chip")
+                page.wait_for_selector("#peek .highlight")
+                assert page.locator("#peek .highlight").count() == 16
+                assert not page.locator("#peek pre b").count()
+                assert "demo.go:10–25" in page.locator("#peek .peek-head").inner_text()
+                assert "119 строк" in page.locator("#peek .peek-meta").inner_text()
+                assert page.locator("#peek pre").evaluate("""pre => {
+                    const number = pre.querySelector('i');
+                    const style = getComputedStyle(number);
+                    return style.fontStyle === 'normal' && style.userSelect === 'none' &&
+                           number.offsetWidth >= 24 && parseFloat(style.marginRight) > 0 &&
+                           pre.textContent.startsWith('package demo');
+                }""")
+                resize("peek")
+                page.click("[data-action=close-peek]")
+                page.click(".quotas")
+                with page.expect_response("**/api/system/status?refresh=1"):
+                    page.click("#btn-refresh-quota")
+                page.wait_for_selector("text=✓ Обновлено")
+                page.keyboard.press("Escape")
+                assert not page.locator("select").count()
+
                 # Exercise both role builders without launching a paid session.
+                def pick(field, value: str) -> None:
+                    field.locator("..").locator(".pick").click()
+                    page.locator(f"#picker-menu [data-value='{value}']").click()
+                    assert field.input_value() == value
+
                 def check_roles(form_selector: str) -> None:
                     form = page.locator(form_selector)
-                    form.locator("[name=team_id]").select_option("feature-delivery")
+                    pick(form.locator("[name=team_id]"), "feature-delivery")
                     assert form.locator("[data-role]").count() == 5
                     coder = form.locator("[data-role=coder]")
-                    coder.locator("[data-field=backend]").select_option("codex")
+                    pick(coder.locator("[data-field=backend]"), "codex")
                     assert coder.locator("[data-field=model]").input_value()
                     form.locator("[data-action=grant-all]").click()
                     assert form.locator("[data-field=autonomy]").evaluate_all(
@@ -788,22 +858,33 @@ def run_demo_audit(harness_bin: Path, out_dir: Path, wait_ms: int = 500, keep_te
                     )
                 )
 
+                resize("side")
+                page.locator("#run-feed-stream .file-chip").last.click()
+                page.wait_for_selector("#peek .highlight")
+                assert page.locator("#peek .highlight").count() == 16
+                page.click("[data-action=close-peek]")
                 assert page.locator(".plane .pulse").count() == 3
                 for mode in ("workspace-auto", "supervised", "full-auto"):
                     assert page.locator(f".agent-card [data-access='{mode}']").count() > 0
                 page.click("[data-action=goal]")
-                page.wait_for_selector(".goal.expanded")
+                page.wait_for_selector(".task-brief[aria-expanded=true]")
                 page.click("[data-action=goal]")
                 page.locator(".artifact-chip").first.click()
                 page.wait_for_selector(".artifact-viewer-body")
-                page.click(".artifacts-hdr [data-action=drawer]")
+                resize("art")
+                page.click(".artifacts-hdr [data-action=close-artifacts]")
                 page.click(".agent-card[data-agent=coder]")
                 assert page.input_value("#run-msg-target") == "coder"
+                assert page.locator(".team-history > :first-child").evaluate(
+                    "el => el.getBoundingClientRect().bottom <= innerHeight"
+                )
+                stamp = page.locator(".room-sheet .seal").text_content()
+                assert "ЛИСТ R-01" in stamp and "REV 2" in stamp
                 page.click("[data-action=configure]")
                 page.wait_for_selector("#configure .role")
                 assert page.input_value("#configure [data-field=persona_id]") == "pragmatic-coder"
                 assert page.input_value("#configure [data-field=autonomy]") == "full-auto"
-                page.click("button[data-action=drawer]")
+                page.click("button[data-mode=artifacts]")
                 page.wait_for_selector(".artifact-viewer-body")
                 screens.append(capture_state(page, sink, out_dir, "06-inspector-drawer.png",
                                              "Agent inspector and artifacts", wait_ms))
@@ -812,16 +893,16 @@ def run_demo_audit(harness_bin: Path, out_dir: Path, wait_ms: int = 500, keep_te
                     return bounds('.artifacts-pane').top >= bounds('.run-header').bottom &&
                            bounds('.artifacts-pane').right <= bounds('.feed-pane').left;
                 }""")
-                page.click(".artifacts-hdr [data-action=drawer]")
+                page.click(".artifacts-hdr [data-action=close-artifacts]")
                 page.click("[data-action=filter-agent][data-agent=all]")
-                page.click("[data-mode=stream]")
+                page.click("button[data-mode=stream]")
                 page.wait_for_selector(".stream .feed-pane")
-                page.click("[data-mode=graph]")
+                page.click("button[data-mode=graph]")
                 page.click("[data-action=theme]")
-                screens.append(capture_state(page, sink, out_dir, "07-light-graph.png",
-                                             "Full Graph · Light", wait_ms))
+                screens.append(capture_state(page, sink, out_dir, "07-dark-graph.png",
+                                             "Full Graph · Dark", wait_ms))
                 page.click("[data-action=theme]")
-                page.click("[data-mode=split]")
+                page.click("button[data-mode=split]")
 
                 # 8. Library Screen (SVG Topology Graph & YAML Source Editor)
                 page.click(".top-tab[data-nav='library']")
@@ -843,7 +924,7 @@ def run_demo_audit(harness_bin: Path, out_dir: Path, wait_ms: int = 500, keep_te
 
                 # 9. Team Room Compact Laptop Viewport (1180x780)
                 page.set_viewport_size({"width": 1180, "height": 780})
-                page.click(".top-tab[data-nav='chats']")
+                page.click(".top-tab[data-nav='runs']")
                 page.click(".entry[data-action='select-run']")
                 page.wait_for_selector(".run-cockpit .agent-card", timeout=10000)
                 page.wait_for_selector(".run-cockpit .feed-event", timeout=10000)

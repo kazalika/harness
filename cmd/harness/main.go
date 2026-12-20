@@ -13,7 +13,7 @@ import (
 	"harness/internal/config"
 )
 
-const harnessVersion = "0.2.0"
+var harnessVersion = "0.2.0"
 
 // cliEnv carries IO streams, resolved home directory, and optional test adapter overrides.
 type cliEnv struct {

@@ -14,18 +14,53 @@ export function escapeHTML(str) {
   return String(str ?? '').replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch]);
 }
 
+const FILE_ENTITIES = Object.fromEntries(Object.entries(HTML_ESCAPES).map(([ch, entity]) => [entity, ch]));
+
 function formatInlineSafe(rawLine) {
   const codeTokens = [];
   const urls = [];
-  // 1. Extract inline `code` spans first so markdown markers inside code are untouched.
+  const files = [];
+
+  // Both inputs are already HTML-escaped. Restore only our own entities for
+  // path decoding, then escape the decoded value for the data attribute.
+  function fileChip(url, label = '') {
+    const ref = url.match(/^file:\/\/(\/[^#]+?)(?:#L(\d+)(?:-L?(\d+))?)?$/);
+    if (!ref) return null;
+    let path;
+    try {
+      path = decodeURIComponent(ref[1].replace(/&(?:amp|lt|gt|quot|#39);/g, e => FILE_ENTITIES[e]));
+    } catch {
+      return null;
+    }
+    if (path.includes('\0')) return null;
+    const start = Number(ref[2]) || 1;
+    const end = Math.max(start, Number(ref[3]) || start);
+    if (!Number.isSafeInteger(end)) return null;
+    const range = ref[2] ? ':' + start + (end > start ? '-' + end : '') : '';
+    const text = label.trim() || escapeHTML(path.split('/').pop()) + range;
+    files.push(`<button type="button" data-action="peek" class="file-chip" data-path="${escapeHTML(path)}" data-start="${ref[2] ? start : ''}" data-end="${end}">§ ${text}</button>`);
+    return '\u0000FILE' + (files.length - 1) + '\u0000';
+  }
+
+  // Only a complete file URI is interactive inside inline code.
   const tokenized = String(rawLine).replace(/\u0000/g, '�').replace(/`([^`\n]+)`/g, (_, codeBody) => {
-    const idx = codeTokens.length;
-    codeTokens.push(`<code class="md-inline">${escapeHTML(codeBody)}</code>`);
-    return `\u0000ICODE${idx}\u0000`;
+    const escaped = escapeHTML(codeBody);
+    if (/^file:\/\/\/\S+$/.test(codeBody)) {
+      const chip = fileChip(escaped);
+      if (chip) return chip;
+    }
+    codeTokens.push(`<code class="md-inline">${escaped}</code>`);
+    return '\u0000ICODE' + (codeTokens.length - 1) + '\u0000';
   });
 
-  // 2. Escape ALL HTML entities in the remaining text before inserting any tags.
   let safe = escapeHTML(tokenized);
+  safe = safe.replace(/\[([^\]\n]*)\]\((file:\/\/\/[^\s)\0]+)\)|(?<![\w/:])(file:\/\/\/[^\s)\]\0]+)/g,
+    (match, label, link, bare) => {
+      if (link) return fileChip(link, label) ?? match;
+      const suffix = bare.match(/[.,;:!?]+$/)?.[0] || '';
+      const chip = fileChip(bare.slice(0, bare.length - suffix.length));
+      return chip ? chip + suffix : match;
+    });
 
   // 3. Safe HTTP(S)-only links: [label](https://...)
   safe = safe.replace(/\[([^\]]+)\]\((https?:\/\/[^\u0000\s)<>"']+)\)/g, (_, label, url) => {
@@ -37,7 +72,8 @@ function formatInlineSafe(rawLine) {
   safe = safe.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   safe = safe.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
 
-  // 5. Restore already-escaped inline code spans.
+  // Labels may themselves contain inline code tokens.
+  safe = safe.replace(/\u0000FILE(\d+)\u0000/g, (_,idx)=>files[idx]);
   safe = safe.replace(/\u0000ICODE(\d+)\u0000/g, (_, idxStr) => {
     return codeTokens[Number(idxStr)] || '';
   });

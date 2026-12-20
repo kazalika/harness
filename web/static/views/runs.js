@@ -1,10 +1,15 @@
 import { icon } from '../icons.js';
 import { escapeHTML, renderMarkdown } from '../markdown.js';
-import { formatAutonomyBadge, toolLabel, statusLabel, parsePayload, isTerminalRunStatus } from '../api.js';
-import { renderPermissionCard } from './chat.js';
+import { state, formatAutonomyBadge, toolLabel, statusLabel, parsePayload, isTerminalRunStatus } from '../api.js';
+import { actions, renderPermissionCard } from './chat.js';
 function time(ev) {
   const date = new Date(ev.timestamp);
   return isNaN(date) ? '' : `<time>${date.toTimeString().slice(0,5)}</time>`;
+}
+
+function artifactLabel(name) {
+  const rev=state.runArtifacts.find(a=>a.name===name)?.revision;
+  return '§ '+escapeHTML(name)+(rev?' · rev '+Number(rev):'');
 }
 
 function transfer(from, to, text, ev, urgent) {
@@ -21,7 +26,7 @@ function transfer(from, to, text, ev, urgent) {
     <div class="md-body">${renderMarkdown(text)}</div>
     ${Array.isArray(refs) && refs.length ? `
       <div class="artifact-ref-chips">
-        ${refs.map(name => `<button type="button" class="artifact-chip" data-action="select-artifact" data-name="${escapeHTML(name)}">${icon('files')} ${escapeHTML(name)}</button>`).join('')}
+        ${refs.map(name => `<button type="button" class="artifact-chip" data-action="select-artifact" data-name="${escapeHTML(name)}">${artifactLabel(name)}</button>`).join('')}
       </div>` : ''}
   </div>`;
 }
@@ -124,7 +129,7 @@ function renderRunFeed(run, events, filterAgent) {
           <div class="feed-event" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
             <div>
               <strong>@${escapeHTML(ev.agent_id || p.author || 'system')}</strong> обновил артефакт
-              <button type="button" class="artifact-chip" data-action="select-artifact" data-name="${escapeHTML(p.name || '')}">${icon("files")} ${escapeHTML(p.name || '')} (рев. ${Number(p.revision || 1)})</button>
+              <button type="button" class="artifact-chip" data-action="select-artifact" data-name="${escapeHTML(p.name || '')}">§ ${escapeHTML(p.name || '')} · rev ${Number(p.revision || 1)}</button>
               <div style="font-size:12px;color:var(--text-muted);margin-top:3px;">${escapeHTML(p.summary || '')}</div>
             </div>
           </div>
@@ -208,7 +213,7 @@ function renderRunFeed(run, events, filterAgent) {
             <div class="md-body">${renderMarkdown(summaryText)}</div>
             ${recs.length > 0 ? `
               <div class="artifact-ref-chips">
-                ${recs.map((name) => `<button type="button" class="artifact-chip" data-action="select-artifact" data-name="${escapeHTML(name)}">${icon('file')} ${escapeHTML(name)}</button>`).join('')}
+                ${recs.map((name) => `<button type="button" class="artifact-chip" data-action="select-artifact" data-name="${escapeHTML(name)}">${artifactLabel(name)}</button>`).join('')}
               </div>
             ` : ''}
           </div>
@@ -343,22 +348,7 @@ function renderAgentInternalLog(run, events, agentId, resolvedPerms) {
           <strong>${d.error ? 'Ошибка хода' : d.completed ? 'Ход завершён' : 'Текущий ход'}</strong>
           ${icon(d.error ? 'close' : d.completed ? 'check' : 'code')}
         </div>
-        ${d.thought ? `
-          <details class="thinking-block" ${!d.completed ? 'open' : ''}>
-            <summary>Размышления (${d.thought.length} симв.)</summary>
-            <div class="thinking-content">${escapeHTML(d.thought)}</div>
-          </details>
-        ` : ''}
-        ${d.tools.length > 0 ? `
-          <div class="tool-pills">
-            ${d.tools.map((tc) => `
-              <details class="tool-pill">
-                <summary><span>${icon('code')} ${escapeHTML(toolLabel(tc.name))}</span><span>${escapeHTML(statusLabel(tc.status))}</span></summary>
-                ${tc.args ? `<pre>${escapeHTML(typeof tc.args === 'string' ? tc.args : JSON.stringify(tc.args, null, 2))}</pre>` : ''}
-              </details>
-            `).join('')}
-          </div>
-        ` : ''}
+        ${actions(d)}
         ${d.perms.map((pm) => renderPermissionCard('run', run.id, agentId, pm)).join('')}
         ${d.text ? `<div class="md-body">${renderMarkdown(d.text)}</div>` : ''}
         ${d.error ? `<div class="validation-box validation-err">${escapeHTML(d.error)}</div>` : ''}

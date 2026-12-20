@@ -9,25 +9,34 @@
 </head>
 <body>
   <div id="app-shell" class="app-shell">
+    <header class="registration">
+      <div class="brand"><button data-action="collapse" title="Свернуть или показать ведомость">H/</button><strong>HARNESS</strong><span id="conn-badge" role="status"></span><small id="brand-meta">LOCAL</small></div>
+      <nav>
+        <button class="top-tab" data-nav="chats"><small>01</small> Чат</button>
+        <button class="top-tab" data-nav="runs"><small>02</small> Схема команды</button>
+        <button class="top-tab" data-nav="library"><small>03</small> Библиотека</button>
+        <button data-action="new-run" data-nav="launch"><small>04</small> Запуск</button>
+      </nav>
+      <button class="quotas" data-action="quotas" aria-label="Квоты подписок" aria-expanded="false"></button>
+      <button data-action="palette" title="Палитра команд (Ctrl + K)">⌘K</button>
+      <button data-action="theme" title="Переключить тему (Shift+D)">◐</button>
+      <button data-action="appearance" title="Типографика и масштаб">Aa</button>
+    </header>
     <div class="workspace-grid">
       <aside class="sidebar" id="sidebar">
-        <div class="row brand"><button data-action="collapse" aria-label="Свернуть панель" title="Свернуть боковую панель"></button>
-          <strong>Harness</strong><span id="conn-badge" role="status"></span><button data-action="palette" title="Быстрый переход (Ctrl + K)" aria-label="Палитра команд">⌘K</button><button data-action="theme" aria-label="Переключить тему" title="Переключить тему"></button>
-        </div>
-        <nav><button class="top-tab active" data-nav="chats">Работа</button>
-          <button class="top-tab" data-nav="library">Библиотека</button></nav>
+        <div class="row ledger-title">Ведомость<button data-action="collapse" title="Свернуть ведомость">«</button></div>
         <div class="sidebar-header" id="sidebar-header"></div>
         <div class="sidebar-list" id="sidebar-list"></div>
-        <footer>
-          <div class="row quota-header">
-            <span>Подписки</span>
-            <span id="quota-status" role="status"></span>
-            <button id="btn-refresh-quota" data-action="refresh-quota" aria-label="Обновить лимиты подписок" title="Обновить лимиты подписок"></button>
-          </div>
-          <div id="quota-buckets"></div></footer>
       </aside>
       <main class="main-stage" id="main-stage"></main>
+      <aside id="peek" hidden></aside>
     </div>
+    <aside id="appearance" hidden></aside>
+    <section id="pop" class="quota-panel" role="dialog" aria-label="Квоты подписок" hidden>
+      <div class="row"><strong>Квоты подписок</strong><button id="btn-refresh-quota" data-action="refresh-quota"><span>↻</span> Обновить</button></div>
+      <output id="quota-status" aria-live="polite"></output>
+      <div id="quota-buckets"></div>
+    </section>
   </div>
 
   <dialog id="command-bar" aria-label="Палитра команд">

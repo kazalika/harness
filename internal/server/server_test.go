@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -336,6 +338,19 @@ func TestSystemCatalogAndQuotaCache(t *testing.T) {
 	}
 	if psRes["active_profile_set"] != "agy-economy" {
 		t.Fatalf("expected active_profile_set agy-economy, got %v", psRes["active_profile_set"])
+	}
+
+	// A preview uses the same topology parser without saving a catalog entry.
+	var draft server.TeamCatalogItem
+	code := doBearer(http.MethodPost, "/api/catalog/validate", map[string]any{
+		"kind": "team", "id": "preview-only", "preview": true,
+		"content": "entry: a\nmembers: [{id: a}, {id: b}]\ntopology: {edges: [a -> b]}\n",
+	}, &draft)
+	if code != http.StatusOK || draft.ID != "preview-only" || strings.Join(draft.Adjacency["a"], ",") != "b" {
+		t.Fatalf("unexpected preview: %d %+v", code, draft)
+	}
+	if _, ok := env.ws.GetTeam(draft.ID); ok {
+		t.Fatal("preview changed the catalog")
 	}
 
 	// Draft validation with non-portable path fails without writing to disk
@@ -1443,3 +1458,77 @@ func TestHTTPMemberOverridesOnStartPromoteAndLiveUpdateRunMember(t *testing.T) {
 	_, _ = env.eng.WaitForRun(context.Background(), promoted.ID)
 }
 
+func TestFilePeek(t *testing.T) {
+	env := setupTestServer(t, nil)
+	parent := t.TempDir()
+	root := filepath.Join(parent, "repo")
+	for _, dir := range []string{"src", ".git", "config"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, data := range map[string]string{"src/a.go": "package a\n", "../outside": "private", ".env": "private", "config/.env.local": "private", ".git/config": "private", "local.yaml": "private", "x.PEM": "private", "large": strings.Repeat("a\n", 150000), "binary": "a\x00b"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, dest := range map[string]string{"link": "../outside", "up": "..", "secret": ".env", "ok": "src/a.go"} {
+		if err := os.Symlink(dest, filepath.Join(root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := env.st.CreateChat(store.ChatRecord{Cwd: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := env.st.CreateRun(store.RunRecord{Cwd: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat, run := "chat_id="+c.ID, "run_id="+r.ID
+	for _, tc := range []struct {
+		scope, path string
+		want        int
+	}{
+		{chat, "src/a.go", 200}, {chat, filepath.Join(root, "src/a.go"), 200}, {run, "ok", 200},
+		{chat, "../outside", 403}, {chat, filepath.Join(parent, "outside"), 403}, {chat, "link", 403}, {chat, "up/outside", 403},
+		{chat, "secret", 403}, {chat, ".env", 403}, {chat, "config/.env.local", 403}, {chat, ".git/config", 403}, {chat, "local.yaml", 403}, {chat, "x.PEM", 403},
+		{chat, "src", 400}, {chat, "binary", 415}, {chat, "large", 200}, {chat, "", 400}, {"", "ok", 400}, {chat + "&" + run, "ok", 400}, {"chat_id=missing", "ok", 404}, {chat, "missing", 404}, {chat, "unauthorized", 401},
+	} {
+		t.Run(tc.scope+"/"+tc.path, func(t *testing.T) {
+			req, err := http.NewRequest("GET", env.baseURL+"/api/files/peek?"+tc.scope+"&path="+url.QueryEscape(tc.path), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want != 401 {
+				req.Header.Set("Authorization", "Bearer "+env.authToken)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				t.Fatalf("got %d want %d", resp.StatusCode, tc.want)
+			}
+			if tc.want != 200 {
+				return
+			}
+			var got struct {
+				Content, Path string
+				Truncated     bool
+				Lines         int `json:"total_lines"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+				t.Fatal(err)
+			}
+			if tc.path == "large" {
+				if !got.Truncated || len(got.Content) != 256<<10 {
+					t.Fatal("invalid truncation")
+				}
+			} else if got.Content != "package a\n" || got.Path != "src/a.go" || got.Lines != 1 || got.Truncated {
+				t.Fatal("invalid source")
+			}
+		})
+	}
+}

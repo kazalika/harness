@@ -1,5 +1,6 @@
 import { escapeHTML, renderMarkdown } from '../markdown.js';
-import { state, isFullAccess, formatAutonomyBadge } from '../api.js';
+import {teamSheet} from '../graph.js';
+import { api, state, isFullAccess, formatAutonomyBadge } from '../api.js';
 
 const KIND_LABELS = {
   team: { singular: 'Команда', plural: 'Команды', create: '+ Новая команда', empty: 'команду' },
@@ -111,70 +112,41 @@ function selectLibraryEntity(kind, id) {
   }
 }
 
-function renderTeamGraphSVG(team) {
-  const members = team.members || [];
-  if (members.length === 0) return '';
-  const W = 396;
-  const H = Math.ceil(members.length / 2) * 84;
-  const coords = Object.create(null);
-  members.forEach((m, idx) => {
-    const slot = idx + members.length % 2;
-    coords[m.id] = {
-      x: !idx && slot ? W / 2 : slot % 2 ? W - 92 : 92,
-      y: 42 + Math.floor(slot / 2) * 84,
-    };
-  });
-
-  const adj = team.adjacency || {};
-  const drawnPairs = new Set();
-  const lines = [];
-  for (const fromId of Object.keys(adj)) {
-    for (const toId of adj[fromId] || []) {
-      const p1 = coords[fromId];
-      const p2 = coords[toId];
-      if (!p1 || !p2) continue;
-      const pairKey = [fromId, toId].sort().join('|');
-      if (drawnPairs.has(pairKey)) continue;
-      const isBidir = (adj[toId] || []).includes(fromId);
-      drawnPairs.add(pairKey);
-      lines.push(
-        `<line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="${isBidir ? 'var(--text-muted)' : '#f59e0b'}" stroke-width="2" stroke-opacity="0.7" />`
-      );
-    }
-  }
-
-  const nodes = members.map((m) => {
-    const pt = coords[m.id];
-    const isEntry = m.id === team.entry;
-    return `
-      <g transform="translate(${pt.x}, ${pt.y})">
-        <rect x="-80" y="-20" width="160" height="40" rx="8" fill="${isEntry ? 'var(--bg-hover)' : 'var(--bg-panel)'}" stroke="${isEntry ? 'var(--text)' : 'var(--border-strong)'}" stroke-width="${isEntry ? '2' : '1.5'}" />
-        <text x="0" y="-2" text-anchor="middle" fill="var(--text)" font-size="11.5" font-weight="700" font-family="monospace">@${escapeHTML(m.id)}${isEntry ? ' ★' : ''}</text>
-        <text x="0" y="13" text-anchor="middle" fill="var(--text-muted)" font-size="12" font-family="sans-serif">${escapeHTML(m.tier || m.model || 'coder')}</text>
-      </g>
-    `;
-  }).join('');
-
-  return `
-    <div class="topology-svg-wrap">
-      <svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg">
-        ${lines.join('')}
-        ${nodes}
-      </svg>
-    </div>
-  `;
+let draftTimer;
+export function schedulePreview(editor) {
+  clearTimeout(draftTimer);
+  if (state.libraryKind!=='team' || !editor) return;
+  const content=editor.value;
+  draftTimer=setTimeout(async()=>{
+    const preview=document.querySelector('.library-card-body');
+    if (!editor.isConnected) return;
+    try {
+      const team=await api('/api/catalog/validate',{method:'POST',body:{
+        preview:true,kind:'team',content,id:document.querySelector('#lib-entity-id').value
+      }});
+      if (!editor.isConnected || editor.value!==content) return;
+      preview.innerHTML=team.members?.length?renderLibraryView(team,true):'Проверьте описание команды и связи ролей';
+    } catch (err) {if (editor.isConnected && editor.value===content) preview.textContent=err.message;}
+  },350);
 }
+document.addEventListener('input',e=>{
+  if (e.target.id==='lib-editor-content') {
+    state.validationResult=null;
+    document.querySelector('.library-card .validation-box')?.remove();
+    schedulePreview(e.target);
+  }
+});
 
-function renderLibraryView() {
+function renderLibraryView(draft,previewOnly=false) {
   const list = getLibraryList(state.libraryKind);
-  const current = !state.creatingEntity ? list.find((x) => x.id === state.selectedEntityId) : null;
+  const current = draft || (!state.creatingEntity ? list.find((x) => x.id === state.selectedEntityId) : null);
   const meta = kindMeta(state.libraryKind);
 
   let inspectorHTML = `<div class="empty-state">Опишите ${escapeHTML(meta.empty)} в редакторе справа и нажмите «Сохранить».</div>`;
   if (current) {
     if (state.libraryKind === 'team') {
       const rows = (current.members || []).map((m) => `
-        <tr>
+        <tr data-role="${escapeHTML(m.id)}">
           <td><code>@${escapeHTML(m.id)}</code>${m.id === current.entry ? ' ★' : ''}</td>
           <td>${escapeHTML(m.persona)}</td>
           <td><span class="badge">${escapeHTML(m.tier || m.model || 'coder')}</span></td>
@@ -187,11 +159,11 @@ function renderLibraryView() {
           <h3 style="margin:0 0 4px;">${escapeHTML(current.name)}</h3>
           <p style="margin:0 0 12px;color:var(--text-muted);font-size:13px;">${escapeHTML(current.description)}</p>
         </div>
-        ${renderTeamGraphSVG(current)}
+        <div class="topology-svg-wrap">${teamSheet(current)}</div>
         <div style="overflow-x:auto;">
           <table style="width:100%;border-collapse:collapse;font-size:12px;text-align:left;">
             <thead>
-              <tr style="border-bottom:1px solid var(--border);color:var(--text-muted);">
+              <tr style="border-bottom:var(--light);color:var(--text-muted);">
                 <th style="padding:6px;">Роль</th>
                 <th style="padding:6px;">Персона</th>
                 <th style="padding:6px;">Профиль</th>
@@ -220,6 +192,7 @@ function renderLibraryView() {
     }
   }
 
+  if (previewOnly) return inspectorHTML;
   let validationHTML = '';
   if (state.validationResult) {
     if (state.validationResult.valid) {

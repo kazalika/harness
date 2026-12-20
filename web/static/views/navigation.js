@@ -14,6 +14,11 @@ export function indicator(status = 'idle') {
 const title = item => item.title || item.team_name || item.team_id || 'Новый чат';
 const matches = (text, query) => text.toLowerCase().includes(query.trim().toLowerCase());
 
+export function sessionCode(tab,id) {
+  const index=state[tab].findIndex(item=>item.id===id);
+  return (tab==='runs'?'R':'C')+'-'+String(index+1).padStart(2,'0');
+}
+
 export function sessions(header, list) {
   const tab = state.sidebarTab || 'runs';
   const kind = tab === 'runs' ? 'run' : 'chat';
@@ -28,7 +33,7 @@ export function sessions(header, list) {
       <button class="btn btn-primary" data-action="new-run">${icon('plus')} Новый запуск</button>
       <button class="btn" data-action="new-chat">${icon('chat')} Новый чат</button>
     </div>
-    <div class="switch">${['runs','chats'].map(key => `
+    <div class="switch">${['chats','runs'].map(key => `
       <button data-action="sessions" data-sidebar-tab="${key}" aria-pressed="${tab === key}">
         ${key === 'runs' ? 'Запуски' : 'Чаты'} (${state[key].length})
       </button>`).join('')}</div>
@@ -39,11 +44,13 @@ export function sessions(header, list) {
     input.setSelectionRange(filter.selectionStart, filter.selectionEnd);
   }
   function populate() {
-    list.innerHTML = state[tab].filter(item => matches(title(item), input.value)).map(item => {
+    list.innerHTML = state[tab].map((item,i) => {
+      if (!matches(title(item),input.value)) return '';
       const turns = Number(item.metrics?.total_turns ?? item.turn_count ?? 0);
       return `<div class="nav-item session ${item.id === active ? 'active' : ''}">
         <button class="entry" data-action="select-${kind}" data-id="${esc(item.id)}" title="${esc(title(item))}">
-          ${kind === 'run' ? indicator(item.status) : icon('chat')}
+          <small>${kind==='run'?'R':'C'}-${String(i+1).padStart(2,'0')}</small>
+          ${kind==='run'?indicator(item.status):item.id===state.activeChatId && state.chatGenerating?indicator('running'):''}
           <span class="nav-item-title">${esc(title(item))}</span>
         </button>
         <div class="session-meta">

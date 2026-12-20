@@ -816,7 +816,9 @@ def run_bench(harness_bin: Path, out_dir: Path) -> Dict[str, Any]:
                 return issues
 
             # Authenticate & land on active workspace
-            page.goto(bootstrap_url, wait_until="networkidle", timeout=20000)
+            page.goto(bootstrap_url, wait_until="domcontentloaded", timeout=20000)
+            page.wait_for_selector(".run-cockpit .node", timeout=10000)
+            page.click("[data-action=theme]")
             page.wait_for_timeout(350)
 
             # Open primary active Team Run
@@ -904,6 +906,9 @@ def run_bench(harness_bin: Path, out_dir: Path) -> Dict[str, Any]:
                     chat_entry.click()
                     page.wait_for_timeout(250)
 
+            # Completed turns hide their tool details until the user expands them.
+            for summary in page.locator("#chat-stream details.actions:not([open]) > summary").all():
+                summary.click()
             curator_chat_eval = page.evaluate(f"""() => {{
               const card = document.querySelector('.curator-run-card[data-spawned-run="{PRIMARY_RUN_ID}"]');
               const updates = document.querySelectorAll('.curator-update-row');
@@ -992,7 +997,7 @@ def run_bench(harness_bin: Path, out_dir: Path) -> Dict[str, Any]:
             # Test Cmd+K / Ctrl+K Command Palette if implemented
             page.keyboard.press("Control+k")
             page.wait_for_timeout(220)
-            cmdk_vis = page.locator('dialog[open], [role="dialog"], .cmdk-backdrop, .cmdk-modal, #cmdk-input').first
+            cmdk_vis = page.locator('dialog[open], [role="dialog"]:visible, .cmdk-backdrop, .cmdk-modal, #cmdk-input').first
             checks["has_cmd_k_palette"] = bool(cmdk_vis.count() > 0 and cmdk_vis.is_visible())
             if checks["has_cmd_k_palette"]:
                 snap("09-command-palette", "Command Palette (Ctrl+K / Cmd+K)")
@@ -1027,7 +1032,7 @@ def run_bench(harness_bin: Path, out_dir: Path) -> Dict[str, Any]:
                 }""")
                 checks["duplicate_library_nav_items"] = dup_nav_items
                 snap("11-library-skills-dark", "Library Skills List & Preview (Zero Duplicated Slugs)")
-                ws_nav = page.locator('[data-nav="chats"]').first
+                ws_nav = page.locator('[data-nav="runs"]').first
                 if ws_nav.count() > 0 and ws_nav.is_visible():
                     ws_nav.click()
                     page.wait_for_timeout(180)

@@ -1,7 +1,9 @@
+import {teamSheet} from '../graph.js';
+import {picker} from './picker.js';
 import { icon } from '../icons.js';
 import { escapeHTML, renderMarkdown } from '../markdown.js';
-import { state, providerNames, accessNames, getAllAvailableModels, getActiveProfileTiers, defaultModelForBackend, renderBackendModelOptionsHTML, getSystemDefaultAutonomy, normalizeAutonomyUI, isFullAccess, formatAutonomyBadge, formatDuration, toolLabel, statusLabel, parsePayload } from '../api.js';
-import { indicator } from './navigation.js';
+import { state, effortNames, providerNames, accessNames, getAllAvailableModels, getActiveProfileTiers, defaultModelForBackend, renderBackendModelOptionsHTML, getSystemDefaultAutonomy, normalizeAutonomyUI, isFullAccess, formatAutonomyBadge, formatDuration, toolLabel, statusLabel, parsePayload } from '../api.js';
+import { indicator, sessionCode } from './navigation.js';
 function options(values, labels, current) {
   return values.map(value => {
     const label = Object.hasOwn(labels, value) ? labels[value] : value;
@@ -46,7 +48,7 @@ function renderCreateChatForm() {
               <span class="curator-preset-icon">${icon('nodes')}</span>
               <span class="curator-preset-text">
                 <strong>Режим Куратора (создание и ведение команд)</strong>
-                <small>Персона «Куратор команд» · harness-meta · Полный доступ · high</small>
+                <small>Персона «Куратор команд» · harness-meta · Полный доступ · Высокое</small>
               </span>
               <span class="curator-preset-action">Применить</span>
             </button>
@@ -56,37 +58,29 @@ function renderCreateChatForm() {
           <div class="form-grid" style="grid-template-columns: 1fr 1.6fr 1fr;">
             <div class="form-group">
               <label for="chat-backend">Провайдер</label>
-              <select id="chat-backend" name="backend">
-                ${options(backends, providerNames, activeBackend)}
-              </select>
+              ${picker(`id="chat-backend" name="backend"`, `${options(backends, providerNames, activeBackend)}`, 'Провайдер')}
             </div>
             <div class="form-group">
               <label for="chat-model">Модель</label>
-              <select id="chat-model" name="model" required>
-                ${renderBackendModelOptionsHTML(activeBackend, activeModel)}
-              </select>
+              ${picker(`id="chat-model" name="model" required`, `${renderBackendModelOptionsHTML(activeBackend, activeModel)}`, 'Модель')}
             </div>
             <div class="form-group">
               <label for="chat-effort">Усилие</label>
-              <select id="chat-effort" name="effort">
-                <option value="low">low</option>
-                <option value="medium" selected>medium</option>
-                <option value="high">high</option>
-                <option value="xhigh">xhigh</option>
-              </select>
+              ${picker(`id="chat-effort" name="effort"`, `<option value="low">Низкое</option>
+                <option value="medium" selected>Среднее</option>
+                <option value="high">Высокое</option>
+                <option value="xhigh">Максимальное</option>`, 'Усилие')}
             </div>
           </div>
 
         <div class="form-grid">
           <div class="form-group">
             <label for="chat-persona">Персона (опционально)</label>
-            <select id="chat-persona" name="persona_id">${personaOptions}</select>
+            ${picker(`id="chat-persona" name="persona_id"`, `${personaOptions}`, 'Персона')}
           </div>
           <div class="form-group">
             <label for="chat-autonomy">Режим доступа</label>
-            <select id="chat-autonomy" name="autonomy">
-              ${options(Object.keys(accessNames), accessNames, getSystemDefaultAutonomy())}
-            </select>
+            ${picker(`id="chat-autonomy" name="autonomy"`, `${options(Object.keys(accessNames), accessNames, getSystemDefaultAutonomy())}`, 'Доступ')}
           </div>
         </div>
 
@@ -297,6 +291,7 @@ function renderActiveChatView() {
       </div>
 
       <div class="chat-controls">
+        <button class="btn btn-sm" data-action="metrics" aria-pressed="${document.body.classList.contains('metrics')}">Σ Метрики</button>
         ${state.chatGenerating ? `<button type="button" class="btn btn-sm btn-danger" data-action="stop-chat">Стоп</button>` : ''}
         <button type="button" class="btn btn-sm btn-purple" data-action="open-promote-modal">Передать команде ↗</button>
       </div>
@@ -308,19 +303,11 @@ function renderActiveChatView() {
 
     <form id="form-send-chat" class="composer-bar">
       <div class="composer-inner">
-        <textarea id="chat-input" rows="2" placeholder="Написать ${escapeHTML(c.model)} (Enter — отправить, Shift+Enter — новая строка)…"></textarea>
-        <select id="live-chat-autonomy" class="select-sm" title="Сменить режим доступа в живой сессии">
-          ${options(Object.keys(accessNames), accessNames, curChatAutonomy)}
-        </select>
-        <select id="live-chat-backend" class="select-sm" title="Провайдер">
-          ${options(backends, providerNames, c.backend)}
-        </select>
-        <select id="live-chat-model" class="select-sm" style="max-width:210px;" title="Модель выбранного провайдера">
-          ${renderBackendModelOptionsHTML(c.backend, c.model)}
-        </select>
-        <select id="live-chat-effort" class="select-sm" title="Уровень усилия (effort)">
-          ${['low', 'medium', 'high', 'xhigh'].map((ef) => `<option value="${ef}" ${ef === (c.effort || 'medium') ? 'selected' : ''}>${ef}</option>`).join('')}
-        </select>
+        <textarea id="chat-input" data-chat="${escapeHTML(c.id)}" rows="2" placeholder="Написать ${escapeHTML(c.model)} (Enter — отправить, Shift+Enter — новая строка)…"></textarea>
+        ${picker(`id="live-chat-autonomy" class="select-sm" title="Сменить режим доступа в живой сессии"`, `${options(Object.keys(accessNames), accessNames, curChatAutonomy)}`, `Сменить режим доступа в живой сессии`)}
+        ${picker(`id="live-chat-backend" class="select-sm" title="Провайдер"`, `${options(backends, providerNames, c.backend)}`, `Провайдер`)}
+        ${picker(`id="live-chat-model" class="select-sm" title="Модель выбранного провайдера"`, `${renderBackendModelOptionsHTML(c.backend, c.model)}`, `Модель выбранного провайдера`)}
+        ${picker(`id="live-chat-effort" class="select-sm" title="Уровень усилия (effort)"`, `${options(Object.keys(effortNames),effortNames,c.effort || 'medium')}`, `Уровень усилия (effort)`)}
 
         <button type="submit" class="btn btn-primary btn-sm" ${state.chatGenerating ? 'disabled' : ''}>Отправить</button>
       </div>
@@ -329,10 +316,12 @@ function renderActiveChatView() {
 }
 
 function renderChatBlock(b, chat) {
+  const date = new Date(b.timestamp);
+  const time = isNaN(date) ? '' : `<time>${date.toTimeString().slice(0,5)}</time>`;
   if (b.kind === 'user') {
     return `
       <div class="msg-card msg-user">
-        <div class="msg-header"><span class="msg-author">Вы</span></div>
+        <div class="msg-header"><span class="msg-author">${time} Вы</span></div>
         <div class="md-body">${renderMarkdown(b.text)}</div>
       </div>
     `;
@@ -340,15 +329,7 @@ function renderChatBlock(b, chat) {
   if (b.kind === 'system') {
     return `<div class="msg-card msg-system"><div class="md-body">${renderMarkdown(b.text)}</div></div>`;
   }
-  if (b.kind === 'promoted') {
-    return `
-      <div class="msg-card msg-system" style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
-        <div>Передано в запуск команды <code>${escapeHTML(b.teamId)}</code> (<code>${escapeHTML(b.runId)}</code>)</div>
-        <button type="button" class="btn btn-xs btn-purple" data-action="jump-run" data-id="${escapeHTML(b.runId)}">Открыть запуск →</button>
-      </div>
-    `;
-  }
-  if (b.kind === 'spawned_run') {
+  if (b.kind === 'spawned_run' || b.kind === 'promoted') {
     const liveRun = state.runs.find((r) => r.id === b.runId);
     const status = liveRun?.status || b.status || 'running';
     const teamTitle = liveRun?.team_name || b.teamName || b.teamId || 'Команда';
@@ -366,6 +347,7 @@ function renderChatBlock(b, chat) {
       : 'is-active';
     return `
       <div class="msg-card curator-run-card ${tone}" data-spawned-run="${escapeHTML(b.runId)}">
+        <div class="mini-sheet" data-action="jump-run" data-id="${escapeHTML(b.runId)}">${teamSheet(state.catalog.teams.find(t=>t.id===(liveRun?.team_id || b.teamId)),liveRun || {id:b.runId,status},state.traffic.get(b.runId),null,true)}</div>
         <div class="curator-run-top">
           <div class="curator-run-head">
             ${indicator(status)}
@@ -376,7 +358,7 @@ function renderChatBlock(b, chat) {
         </div>
         ${goalText ? `<div class="curator-run-goal">${escapeHTML(goalText)}</div>` : ''}
         <div class="curator-run-meta">
-          <code>${escapeHTML(b.runId)}</code>
+          <code title="${escapeHTML(b.runId)}">${liveRun?sessionCode("runs",liveRun.id):escapeHTML(b.teamId)}</code>
           ${stats.map((s) => `<span>${escapeHTML(s)}</span>`).join('')}
         </div>
       </div>
@@ -424,34 +406,14 @@ function renderChatBlock(b, chat) {
               <strong>${escapeHTML(headline)}</strong>
               ${teamTitle ? `<span class="curator-update-team">· ${escapeHTML(teamTitle)}</span>` : ''}
             </div>
-            ${detail ? `<div class="curator-update-detail">${escapeHTML(detail)}</div>` : ''}
+            ${detail ? `<div class="curator-update-detail">${renderMarkdown(detail)}</div>` : ''}
+            ${b.recommendedArtifacts.map(name=>`<button class="artifact-chip" data-action="chat-artifact" data-id="${escapeHTML(b.runId)}" data-name="${escapeHTML(name)}">§ ${escapeHTML(name)}</button>`).join('')}
           </div>
         </div>
         ${b.runId ? `<button type="button" class="btn btn-sm curator-jump-btn" data-action="jump-run" data-id="${escapeHTML(b.runId)}">Открыть запуск →</button>` : ''}
       </div>
     `;
   }
-
-  const thinkingHTML = b.thought ? `
-    <details class="thinking-block" ${!b.completed ? 'open' : ''}>
-      <summary>Размышления (${b.thought.length} симв.)</summary>
-      <div class="thinking-content">${escapeHTML(b.thought)}</div>
-    </details>
-  ` : '';
-
-  const toolsHTML = b.tools.length > 0 ? `
-    <div class="tool-pills">
-      ${b.tools.map((tc) => `
-        <details class="tool-pill">
-          <summary>
-            <span>${icon('code')} ${escapeHTML(toolLabel(tc.name))}</span>
-            <span>${escapeHTML(statusLabel(tc.status))}</span>
-          </summary>
-          ${tc.args ? `<pre>${escapeHTML(typeof tc.args === 'string' ? tc.args : JSON.stringify(tc.args, null, 2))}</pre>` : ''}
-        </details>
-      `).join('')}
-    </div>
-  ` : '';
 
   const permsHTML = b.permissions.map((pm) => renderPermissionCard('chat', chat.id, '', pm)).join('');
 
@@ -472,11 +434,10 @@ function renderChatBlock(b, chat) {
   return `
     <div class="msg-card">
       <div class="msg-header">
-        <span class="msg-author">Ассистент <span class="badge">${escapeHTML(chat.backend)} · ${escapeHTML(chat.model)}</span></span>
+        <span class="msg-author">${time} ${escapeHTML(chat.persona_id || "Ассистент")} <span class="badge">${escapeHTML(chat.backend)} · ${escapeHTML(chat.model)}</span></span>
         ${!b.completed ? `<span class="badge badge-thinking">генерация…</span>` : ''}
       </div>
-      ${thinkingHTML}
-      ${toolsHTML}
+      ${actions(b)}
       ${permsHTML}
       <div class="md-body">${renderMarkdown(b.text)}</div>
       ${errHTML}
@@ -513,3 +474,31 @@ function renderPermissionCard(scope, targetId, agentId, pm) {
 
 
 export { renderCreateChatForm, renderActiveChatView, renderPermissionCard };
+
+export function actions(b) {
+  const count=b.tools.length+Number(!!b.thought);
+  if (!count) return '';
+  const thinkingHTML = b.thought ? `
+    <details class="thinking-block" ${!b.completed ? 'open' : ''}>
+      <summary>Размышления (${b.thought.length} симв.)</summary>
+      <div class="thinking-content">${escapeHTML(b.thought)}</div>
+    </details>
+  ` : '';
+
+  const toolsHTML = b.tools.length > 0 ? `
+    <div class="tool-pills">
+      ${b.tools.map((tc) => `
+        <details class="tool-pill">
+          <summary>
+            <span>${icon('code')} ${escapeHTML(toolLabel(tc.name))}</span>
+            <span>${escapeHTML(statusLabel(tc.status))}</span>
+          </summary>
+          ${tc.args ? `<pre>${escapeHTML(typeof tc.args === 'string' ? tc.args : JSON.stringify(tc.args, null, 2))}</pre>` : ''}
+        </details>
+      `).join('')}
+    </div>
+  ` : '';
+
+  const active=!b.completed && b.tools.findLast(t=>['running','in_progress'].includes(t.status));
+  return `<details class="actions" ${b.completed?'':'open'}><summary>Действия · ${count} ${active?' · '+escapeHTML(toolLabel(active.name)):''}</summary>${thinkingHTML}${toolsHTML}</details>`;
+}

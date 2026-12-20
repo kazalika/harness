@@ -233,16 +233,18 @@ func (s *Server) renderLoginPromptPage(w http.ResponseWriter, statusCode int, er
   <title>Harness — Локальная авторизация</title>
   <style>
     :root {
-      --bg: #09090b;
-      --panel: #111113;
-      --border: #303034;
-      --text: #f4f4f5;
-      --muted: #a1a1aa;
-      --accent: #f4f4f5;
-      --accent-hover: #d4d4d8;
+      --bg: #f4f0e6;
+      --panel: #fbf9f3;
+      --border: #8f897d;
+      --text: #141413;
+      --muted: #6b655a;
+      --accent: #1d4ed8;
+      --accent-hover: #1a44be;
+      --grid: #1d4ed811;
+      --on-accent: #fff;
       --danger-bg: rgba(239, 68, 68, 0.14);
       --danger-border: rgba(239, 68, 68, 0.4);
-      --danger-text: #fca5a5;
+      --danger-text: #ac3424;
     }
     * { box-sizing: border-box; }
     body {
@@ -252,18 +254,18 @@ func (s *Server) renderLoginPromptPage(w http.ResponseWriter, statusCode int, er
       align-items: center;
       justify-content: center;
       padding: 24px;
-      background: radial-gradient(circle at top, #18181b 0%%, var(--bg) 60%%);
+      background: linear-gradient(var(--grid) 1px,transparent 1px) 0 0/24px 24px,linear-gradient(90deg,var(--grid) 1px,transparent 1px) 0 0/24px 24px,var(--bg);
       color: var(--text);
-      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-family: ui-monospace, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
     .card {
       width: 100%%;
       max-width: 480px;
       background: var(--panel);
       border: 1px solid var(--border);
-      border-radius: 14px;
+      border-radius: 0;
       padding: 28px;
-      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+      box-shadow: 4px 4px #1414131f;
     }
     .badge {
       display: inline-block;
@@ -271,41 +273,46 @@ func (s *Server) renderLoginPromptPage(w http.ResponseWriter, statusCode int, er
       font-weight: 600;
       letter-spacing: 0.08em;
       text-transform: uppercase;
-      color: #f4f4f5;
+      color: #141413;
       background: rgba(180, 180, 180, 0.14);
       border: 1px solid rgba(180, 180, 180, 0.3);
       padding: 4px 9px;
-      border-radius: 999px;
+      border-radius: 0;
       margin-bottom: 14px;
     }
-    h1 { margin: 0 0 10px; font-size: 22px; font-weight: 650; }
+    h1 { display:flex; align-items:center; gap:10px; margin:0 0 10px; font-size:22px; font-weight:650; }
+    h1 span { background:var(--accent); color:var(--on-accent); padding:5px; font:600 16px/1 ui-monospace, monospace; }
     p { margin: 0 0 16px; font-size: 14px; line-height: 1.55; color: var(--muted); }
     code {
+      display: inline-block;
+      max-width: 100%%;
+      margin: 2px 0;
+      line-height: 1.35;
       font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
       font-size: 12.5px;
-      background: #18181b;
+      background: var(--bg);
       border: 1px solid var(--border);
       padding: 2px 6px;
-      border-radius: 5px;
-      color: #f4f4f5;
+      border-radius: 0;
+      color: #141413;
       word-break: break-all;
     }
     .cmd-box {
-      background: #18181b;
+      background: var(--bg);
       border: 1px solid var(--border);
-      border-radius: 8px;
+      border-radius: 0;
       padding: 12px 14px;
       margin-bottom: 18px;
       font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
       font-size: 13px;
-      color: #f4f4f5;
+      color: #141413;
     }
     .err {
       background: var(--danger-bg);
       border: 1px solid var(--danger-border);
       color: var(--danger-text);
       padding: 10px 12px;
-      border-radius: 8px;
+      border-radius: 0;
       font-size: 13px;
       margin-bottom: 16px;
     }
@@ -313,9 +320,9 @@ func (s *Server) renderLoginPromptPage(w http.ResponseWriter, statusCode int, er
     input[type="password"] {
       width: 100%%;
       padding: 10px 12px;
-      background: #18181b;
+      background: var(--bg);
       border: 1px solid var(--border);
-      border-radius: 8px;
+      border-radius: 0;
       color: var(--text);
       font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
       font-size: 13px;
@@ -326,20 +333,25 @@ func (s *Server) renderLoginPromptPage(w http.ResponseWriter, statusCode int, er
       width: 100%%;
       padding: 10px 16px;
       background: var(--accent);
-      color: #09090b;
+      color: var(--on-accent);
       border: none;
-      border-radius: 8px;
+      border-radius: 0;
       font-size: 14px;
       font-weight: 600;
       cursor: pointer;
     }
     button:hover { background: var(--accent-hover); }
+
+    @media (prefers-color-scheme: dark) {
+      :root { --bg:#1a1a18; --panel:#222220; --text:#e6e2d6; --muted:#a8a295; --accent:#8aa8f5; --accent-hover:#a6bdf8; --danger-text:#e8806a; --border:#6b675e; --grid:#8aa8f514; --on-accent:#131312; }
+      code, .cmd-box, .badge { color:var(--text); }
+    }
   </style>
 </head>
 <body>
   <div class="card">
     <span class="badge">Loopback Guard · 127.0.0.1</span>
-    <h1>Harness Web UI</h1>
+    <h1><span aria-hidden="true">H/</span>Harness Web UI</h1>
     <p>Локальный демон требует сессионную cookie для защиты ваших CLI-инструментов от CSRF и межпортовых запросов в браузере.</p>
     <p>Выполните в терминале для автоматического входа в браузере:</p>
     <div class="cmd-box">$ harness ui</div>

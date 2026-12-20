@@ -448,6 +448,7 @@ func (s *Server) handleValidateCatalog(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Kind    string `json:"kind"`
 		ID      string `json:"id"`
+		Preview bool   `json:"preview"`
 		Content string `json:"content"`
 	}
 	if err := decodeJSONBody(w, r, &req, true); err != nil {
@@ -455,6 +456,19 @@ func (s *Server) handleValidateCatalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The editor only needs parsed topology while typing. Avoid cloning
+	// the workspace or writing a draft until explicit validation.
+	if req.Preview && req.Kind == "team" {
+		team, err := config.ParseTeam(req.ID, req.Content, "")
+		if err == nil {
+			if adj, err := team.Adjacency(); err == nil {
+				writeJSON(w, http.StatusOK, TeamCatalogItem{Team: *team, Adjacency: adj})
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"valid": false})
+		return
+	}
 	ws := s.eng.Workspace()
 
 	// If no draft entity was submitted, validate the current $HARNESS_HOME workspace.

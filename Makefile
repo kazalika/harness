@@ -1,4 +1,4 @@
-.PHONY: build test race cross install clean
+.PHONY: build test race cross install clean release-check
 
 LDFLAGS := -s -w
 
@@ -13,8 +13,9 @@ race:
 	HARNESS_AGENT_TOKEN= HARNESS_MCP_URL= HARNESS_HOME= CC=clang CGO_ENABLED=1 go test -race -count=1 ./...
 
 install: build
-	@mkdir -p $(HOME)/.local/bin
-	install -m 0755 ./bin/harness $(HOME)/.local/bin/harness
+	@set -e; dir="$(HOME)/.local/bin"; mkdir -p "$$dir"; \
+	tmp=$$(mktemp "$$dir/.harness.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
+	install -m 0755 ./bin/harness "$$tmp"; mv -f "$$tmp" "$$dir/harness"
 
 cross:
 	@mkdir -p dist
@@ -22,6 +23,9 @@ cross:
 	GOOS=linux  GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="$(LDFLAGS)" -o dist/harness-linux-arm64  ./cmd/harness
 	GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="$(LDFLAGS)" -o dist/harness-darwin-arm64 ./cmd/harness
 	GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="$(LDFLAGS)" -o dist/harness-darwin-amd64 ./cmd/harness
+
+release-check:
+	./scripts/release-check.sh
 
 clean:
 	rm -rf bin dist

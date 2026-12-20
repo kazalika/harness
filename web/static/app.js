@@ -1,20 +1,24 @@
-import { sessions, indicator, bindCommands } from './views/navigation.js';
+import {picker, replaceOptions, setPickerValue} from './views/picker.js';
+import { sessions, sessionCode, indicator, bindCommands } from './views/navigation.js';
 import { escapeHTML, renderMarkdown } from './markdown.js';
-import { state, api, toast, parsePayload, formatDuration, normalizeAutonomyUI, formatAutonomyBadge, getSystemDefaultAutonomy, getActiveProfileTiers, defaultModelForBackend, renderBackendModelOptionsHTML, isTerminalRunStatus } from './api.js';
+import { state, effortNames, api, toast, parsePayload, formatDuration, normalizeAutonomyUI, formatAutonomyBadge, getSystemDefaultAutonomy, getActiveProfileTiers, defaultModelForBackend, renderBackendModelOptionsHTML, isTerminalRunStatus } from './api.js';
 import { renderCreateChatForm, renderActiveChatView } from './views/chat.js';
 import { renderRunFeed } from './views/runs.js';
-import { getLibraryList, selectLibraryEntity, starterTemplateForKind, renderLibraryView, kindMeta } from './views/library.js';
+import { schedulePreview, getLibraryList, selectLibraryEntity, starterTemplateForKind, renderLibraryView, kindMeta } from './views/library.js';
 
-import { graph } from './graph.js';
+import { graph, teamSheet } from './graph.js';
 import { icon } from './icons.js';
 import { builder, roleCard, models, overrides } from './views/role_builder.js';
 
-document.querySelector('[data-action=theme]').innerHTML = icon('theme');
-document.querySelector('[data-action=collapse]').innerHTML = icon('panel');
+import {renderQuotas} from './views/quotas.js';
+import {stored, remember} from './views/appearance.js';
+import {splitter} from './views/panels.js';
+import {closePeek} from './views/peek.js';
+
 const quotaButton = document.querySelector('#btn-refresh-quota');
 const quotaStatus = document.querySelector('#quota-status');
 let quotaReset;
-quotaButton.innerHTML = icon('refresh');
+state.traffic=new Map();
 let globalES = null;
 let chatES = null;
 let runES = null;
@@ -80,7 +84,6 @@ async function refreshQuota() {
   quotaButton.dataset.state = 'loading';
   quotaButton.title = 'Обновление лимитов подписок';
   quotaStatus.textContent = 'Обновляем…';
-  quotaButton.innerHTML = icon('refresh');
 
   const started = performance.now();
   const duration = 640;
@@ -109,13 +112,12 @@ async function refreshQuota() {
 
   quotaButton.disabled = false;
   quotaButton.dataset.state = error ? 'error' : 'success';
-  quotaButton.innerHTML = icon(error ? 'alert' : 'check');
-  quotaStatus.textContent = error ? 'Не обновлено' : 'Обновлено';
+
+  quotaStatus.textContent = error ? 'Не обновлено' : '✓ Обновлено '+new Date().toTimeString().slice(0,8);
   quotaButton.title = error ? `Ошибка обновления: ${error.message}. Повторить` : 'Обновить ещё раз';
   quotaReset = setTimeout(() => {
     delete quotaButton.dataset.state;
-    quotaButton.innerHTML = icon('refresh');
-    quotaButton.title = quotaButton.getAttribute('aria-label');
+    quotaButton.title = 'Обновить квоты';
     quotaStatus.textContent = '';
   }, error ? 5000 : 1800);
 }
@@ -174,11 +176,22 @@ function connectGlobalSSE() {
     try { ev = JSON.parse(e.data); } catch { return; }
     if (!ev) return;
 
+    if (ev.type==='artifact_updated') chatBoards.delete(ev.target_id);
+    if (ev.scope==='run' && ev.type==='message_queued' && state.tab==='chats') {
+      const card=document.querySelector(`[data-spawned-run="${CSS.escape(ev.target_id)}"]`);
+      const run=state.runs.find(r=>r.id===ev.target_id);
+      if (card && run) {
+        const recent=(state.traffic.get(run.id)||[]).slice(-2);
+        recent.push(ev);
+        state.traffic.set(run.id,recent);
+        card.querySelector('.mini-sheet').innerHTML=teamSheet(state.catalog.teams.find(t=>t.id===run.team_id),run,recent,null,true);
+      }
+    }
     // Debounce sidebar list refreshes on state transitions
     const importantTypes = new Set([
       'session_info', 'assistant_message', 'turn_failed', 'chat_promoted_to_team',
       'chat_spawned_run', 'curator_run_update', 'system_notice',
-      'run_started', 'run_continued', 'run_waiting_user', 'run_wrapping_up', 'run_paused', 'run_resumed',
+      'run_started', 'member_updated', 'turn_started', 'turn_completed', 'run_continued', 'run_waiting_user', 'run_wrapping_up', 'run_paused', 'run_resumed',
       'run_completed', 'run_failed', 'run_stopped', 'agent_asked_user',
       'autonomy_updated', 'meta_entity_upserted', 'meta_entity_deleted',
     ]);
@@ -207,40 +220,14 @@ function connectGlobalSSE() {
 // --- Topbar Rendering ---
 
 function renderTopbar() {
-  // Active tab buttons
-  document.querySelectorAll('.top-tab').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.nav === (state.tab === 'runs' ? 'chats' : state.tab));
-  });
-
-
-  const quotas = state.system?.quotas || {};
-  const groups = quotas.agy?.groups || [];
-  const codex = state.system?.doctor?.backends?.find(b => b.backend === 'codex');
-  const codexGroups = quotas.codex?.groups || [];
-  const plan = codexGroups.find(g => g.description)?.description.replace(/^Plan:\s*/i,'');
-  const rows = [
-    ['Antigravity · Gemini', groups.filter(g => /gemini/i.test(g.name))],
-    ['Antigravity · Claude/GPT', groups.filter(g => /claude|gpt/i.test(g.name))],
-    ['OpenAI Codex' + (plan ? ' · '+escapeHTML(plan) : ''), codexGroups, codex?.ready],
-  ];
-  const usage = rows.map(([label, groups, connected]) => {
-    const buckets = groups.flatMap(g => g.buckets || [])
-      .filter(b => Number.isFinite(b.remaining_pct));
-    if (!buckets.length) return `<div>${label}<small>${connected ? "Подключён" : "Нет данных о лимитах"}</small></div>`;
-    const meters = buckets.sort((a,b) => Number(b.window === 'weekly') - Number(a.window === 'weekly')).map(b => {
-      const pct = Math.max(0, Math.min(100, b.remaining_pct));
-      const level = pct < 10 ? 'low' : pct < 20 ? 'warn' : 'ok';
-      const windowLabel = b.window === 'weekly' ? '7д' : b.window === '5h' ? '5ч' : escapeHTML(b.window || b.id);
-      return `<div>
-        <small>${windowLabel} ${Math.round(pct)}%</small>
-        <div class="quota-track ${level}" role="meter" aria-label="${label} ${windowLabel} осталось" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
-          <div style="width:${pct}%"></div>
-        </div>
-      </div>`;
-    }).join('');
-    return `<div>${label}<div class="quota-windows">${meters}</div></div>`;
-  }).join('');
-  document.getElementById('quota-buckets').innerHTML = usage;
+  const profile = document.getElementById('brand-meta');
+  profile.textContent = (state.catalog.active_profile_set || 'LOCAL').toUpperCase();
+  profile.title = profile.textContent;
+  const tab = state.tab==='runs' && state.creatingRun ? 'launch' : state.tab;
+  for (const btn of document.querySelectorAll('[data-nav]')) {
+    btn.setAttribute('aria-pressed',btn.dataset.nav===tab);
+  }
+  renderQuotas(state.system);
 }
 
 function renderSidebar() {
@@ -309,18 +296,11 @@ const feedResize = new ResizeObserver(([{ target }]) => {
 const roomResize = new ResizeObserver(entries => {
   for (const {target, contentRect} of entries) {
     if (!target.isConnected) continue;
-    if (target.matches('.canvas')) {
-      const plane = target.querySelector('.plane');
-      if (!plane) continue;
-      const scale = Math.min(1, contentRect.width / plane.offsetWidth, contentRect.height / plane.offsetHeight);
-      target.style.setProperty('--fit', scale);
-    } else {
-      // Measure the unmasked text even when its parent is clamped.
-      const brief = target.closest('.task-brief');
-      const short = contentRect.height <= 2 * parseFloat(getComputedStyle(target).lineHeight);
-      brief.classList.toggle('short', short);
-      if (short && state.expanded) expandGoal(brief, false);
-    }
+    // Measure the unmasked text even when its parent is clamped.
+    const brief = target.closest('.task-brief');
+    const short = contentRect.height <= 2 * parseFloat(getComputedStyle(target).lineHeight);
+    brief.classList.toggle('short', short);
+    if (short && state.expanded) expandGoal(brief, false);
   }
 });
 
@@ -338,6 +318,10 @@ function renderMainStage(scrollFeed = true) {
   feedResize.disconnect();
   const stage = document.getElementById('main-stage');
   if (!stage) return;
+  const scope = state.tab==='runs' && !state.creatingRun ? state.activeRunId :
+    state.tab==='chats' && !state.creatingChat ? state.activeChatId : '';
+  if (!scope || stage.dataset.scope!==scope) closePeek();
+  stage.dataset.scope=scope || '';
 
   // Preserve composer text & focus across live SSE re-renders
   const activeEl = document.activeElement;
@@ -360,9 +344,14 @@ function renderMainStage(scrollFeed = true) {
     if (state.creatingChat || !state.activeChat) {
       stage.innerHTML = renderCreateChatForm();
     } else {
+      const stream = document.querySelector('#chat-stream');
+      const sameChat = savedChatInput?.dataset.chat===state.activeChatId;
+      const oldTop = sameChat && stream && stream.scrollHeight-stream.scrollTop-stream.clientHeight>120 ? stream.scrollTop : null;
+      const composer = sameChat && document.querySelector('.composer-inner:has(.pick[aria-expanded=true])');
       stage.innerHTML = renderActiveChatView();
+      if (composer) stage.querySelector('.composer-inner').replaceWith(composer);
       const nextChatInput = document.getElementById('chat-input');
-      if (nextChatInput && chatDraft && chatDraft.value) {
+      if (savedChatInput?.dataset.chat===state.activeChatId && nextChatInput && chatDraft && chatDraft.value) {
         nextChatInput.value = chatDraft.value;
       }
       if (activeId === 'chat-input' && nextChatInput) {
@@ -371,7 +360,9 @@ function renderMainStage(scrollFeed = true) {
           nextChatInput.setSelectionRange(chatDraft.selStart, chatDraft.selEnd);
         }
       }
-      scrollStreamToBottom('chat-stream');
+      if (oldTop!=null) stage.querySelector('#chat-stream').scrollTop=oldTop;
+      else scrollStreamToBottom('chat-stream');
+      hydrateArtifactChips(stage);
     }
     return;
   }
@@ -379,10 +370,13 @@ function renderMainStage(scrollFeed = true) {
   if (state.tab === 'runs') {
     if (state.creatingRun || !state.activeRun) {
       stage.innerHTML = renderCreateRunForm();
+      previewLaunch();
     } else {
       const config = stage.querySelector('#configure');
       const canvas = stage.querySelector('.canvas');
+      const sheetTop = stage.querySelector('.room-sheet')?.scrollTop || 0;
       const replies = stage.querySelectorAll('.ask-reply-input');
+      const openPicker = stage.querySelector('.pick[aria-expanded=true]')?.parentElement;
       const viewer = stage.querySelector('.artifact-viewer-body')?.scrollTop;
       const oldRoom = stage.querySelector('.run-cockpit');
       const oldView = oldRoom?.dataset.mode;
@@ -395,13 +389,15 @@ function renderMainStage(scrollFeed = true) {
       room.dataset.mode = state.mode;
       if (oldView !== state.mode) room.classList.add('entering');
       const goal = stage.querySelector('.goal');
-      roomResize.observe(goal.firstElementChild);
-      if (sameRun) goal.scrollTop = briefScroll;
+      if (goal) {
+        roomResize.observe(goal.firstElementChild);
+        if (sameRun) goal.scrollTop = briefScroll;
+      }
+      if (sameRun && oldView===state.mode) room.querySelector('.room-sheet')?.scrollTo(0,sheetTop);
       if (sameRun && canvas && canvas.innerHTML === room.querySelector('.canvas')?.innerHTML) {
         room.querySelector('.canvas').replaceWith(canvas);
       }
-      const nextCanvas = room.querySelector('.canvas');
-      if (nextCanvas) roomResize.observe(nextCanvas);
+
       // Keep local edits and scroll positions while SSE updates the run snapshot.
       if (sameRun && config?.querySelector('[data-role]')?.dataset.role === state.runAgentFilter) {
         stage.querySelector('#configure')?.replaceWith(config);
@@ -409,6 +405,10 @@ function renderMainStage(scrollFeed = true) {
       room.querySelector('.artifacts-tabs [aria-pressed=true]')?.scrollIntoView({block:'nearest', inline:'nearest'});
       if (viewer && sameRun && previousArtifact === state.selectedArtifactName) {
         stage.querySelector('.artifact-viewer-body')?.scrollTo(0,viewer);
+      }
+      if (sameRun && openPicker && !openPicker.isConnected && openPicker.firstElementChild.id) {
+        const next = document.getElementById(openPicker.firstElementChild.id);
+        next?.closest('.picker')?.replaceWith(openPicker);
       }
       const nextRunInput = document.getElementById('run-msg-input');
       if (sameRun && nextRunInput && runDraft && runDraft.value) {
@@ -455,6 +455,7 @@ function renderMainStage(scrollFeed = true) {
   }
 
   stage.innerHTML = renderLibraryView();
+  if (state.creatingEntity || state.validationResult) schedulePreview(document.querySelector('#lib-editor-content'));
 }
 
 function autoResizeRunTextarea(el) {
@@ -474,14 +475,27 @@ function scrollStreamToBottom(id) {
 // 1. SINGLE CHAT SCREEN
 // ============================================================================
 
+const chatBoards = new Map();
+function hydrateArtifactChips(stage) {
+  for (const chip of stage.querySelectorAll('[data-action=chat-artifact]')) {
+    const {id,name}=chip.dataset;
+    if (!chatBoards.has(id)) chatBoards.set(id,api('/api/runs/'+encodeURIComponent(id)+'/artifacts').catch(()=>[]));
+    chatBoards.get(id).then(artifacts=>{
+      const art=artifacts.find(a=>a.name===name);
+      if (chip.isConnected && art) chip.textContent+=' · rev '+Number(art.revision);
+    });
+  }
+}
+
 async function selectChat(chatId) {
+  chatBoards.clear();
   closeSessionStreams();
   state.tab = state.sidebarTab = 'chats';
   state.creatingChat = false;
   state.activeChatId = chatId;
   try {
     const detail = await api(`/api/chats/${encodeURIComponent(chatId)}`);
-    if (state.tab === 'runs' || state.activeChatId !== chatId) return;
+    if (state.tab !== 'chats' || state.activeChatId !== chatId) return;
     state.activeChat = detail;
     state.chatEvents = detail.events || [];
     state.chatGenerating = Boolean(detail.active);
@@ -507,7 +521,7 @@ function connectChatSSE(chatId, afterSeq) {
     state.chatEvents.push(ev);
 
     if (ev.type === 'user_message' || ev.type === 'thought_delta' || ev.type === 'text_delta' || ev.type === 'tool_call') {
-      state.chatGenerating = true;
+      if (!state.chatGenerating) {state.chatGenerating = true;renderSidebar();}
     }
     if (ev.type === 'assistant_message' || ev.type === 'turn_failed') {
       state.chatGenerating = false;
@@ -573,7 +587,7 @@ function openPromoteModal() {
         </p>
         <div class="form-group">
           <label for="promote-team">Целевая команда</label>
-          <select id="promote-team" name="team_id" required>${teamOptions}</select>
+          ${picker(`id="promote-team" name="team_id" required`, `${teamOptions}`, 'Команда')}
         </div>
         <div class="form-group">
           <label for="promote-goal">Цель для команды</label>
@@ -614,14 +628,14 @@ function renderCreateRunForm() {
   }).join('');
 
   return `
-    <div class="stage-scroll">
+    <div class="stage-scroll launch">
       <form id="form-create-run" class="form-container">
-        <h2 class="form-title">Запуск команды агентов</h2>
+        <h2 class="form-title">Новый запуск</h2>
         <p class="form-subtitle">Координация специализированных ролей вокруг общей доски артефактов с гибернацией процессов, контролем времени, ходов и лимитов подписок.</p>
 
         <div class="form-group">
           <label for="run-team">Топология команды</label>
-          <select id="run-team" name="team_id" required>${teamOptions}</select>
+          ${picker(`id="run-team" name="team_id" required`, `${teamOptions}`, 'Команда')}
         </div>
 
         <div class="builder">${builder(firstTeam)}</div>
@@ -658,20 +672,36 @@ function renderCreateRunForm() {
           <button type="submit" class="btn btn-primary">Запустить команду</button>
         </div>
       </form>
+      <section id="launch-preview"></section>
     </div>
   `;
+}
+
+function previewLaunch() {
+  const form=document.querySelector('#form-create-run');
+  if (!form) return;
+  const team=state.catalog.teams.find(t=>t.id===form.elements.team_id.value);
+  if (!team) return;
+  const values=overrides(form);
+  const selected=form.querySelector('.chosen')?.dataset.role;
+  document.querySelector('#launch-preview').innerHTML=`<small>СХЕМА / ${escapeHTML(team.id)}</small>
+    <h2>${escapeHTML(team.name)}</h2><p>${escapeHTML(team.description)}</p>
+    ${teamSheet(team,{member_overrides:values},[],selected)}
+    <h4>Спецификация ролей</h4>
+    ${Object.entries(values).map(([id,m])=>`<div class="spec-row"><strong>@${escapeHTML(id)}</strong><span>${escapeHTML(m.persona_id)}</span>
+      <span>${escapeHTML(m.model)} · ${escapeHTML(effortNames[m.effort] || m.effort)}</span><span>${escapeHTML(formatAutonomyBadge(m.autonomy))}</span></div>`).join('')}`;
 }
 
 async function selectRun(runId) {
   closeSessionStreams();
   state.tab = state.sidebarTab = 'runs';
-  Object.assign(state,{creatingRun:false, mode:'split', prevMode:'split', expanded:false, configure:false});
+  Object.assign(state,{creatingRun:false, mode:['graph','stream','artifacts'].includes(stored('mode'))?stored('mode'):'split', prevMode:'split', artWide:false, expanded:false, configure:false});
   state.activeRunId = runId;
   state.runAgentFilter = 'all';
   state.runMsgTarget = '';
   try {
     const detail = await api(`/api/runs/${encodeURIComponent(runId)}`);
-    if (state.tab === 'chats' || state.activeRunId !== runId) return;
+    if (state.tab !== 'runs' || state.activeRunId !== runId) return;
     state.activeRun = detail;
     state.runArtifacts = detail.artifacts || [];
     state.runEvents = [];
@@ -763,6 +793,8 @@ async function loadArtifactContent(runId, name, rerender = true) {
 function setMode(mode) {
   if (mode === 'artifacts' && state.mode !== mode) state.prevMode = state.mode;
   state.mode = mode;
+  state.artWide = false;
+  remember('mode',mode);
 }
 
 function openArtifact(name) {
@@ -801,7 +833,6 @@ function tickRunTimer() {
   }
 }
 
-
 function renderRunComposer(r, memberIds, isActivelyRunning) {
   const defaultTarget = (state.runMsgTarget && memberIds.includes(state.runMsgTarget))
     ? state.runMsgTarget
@@ -814,9 +845,7 @@ function renderRunComposer(r, memberIds, isActivelyRunning) {
   const placeholder = r.status === 'waiting_user' ? 'Ответить команде…' : 'Сообщение…';
   return `
         <form id="form-send-run-msg" class="run-composer">
-          <select id="run-msg-target" class="select-sm" title="Получатель в команде">
-            ${memberIds.map((id) => `<option value="${escapeHTML(id)}" ${defaultTarget === id ? 'selected' : ''}>@${escapeHTML(id)}${id === r.entry_agent_id ? ' (вход)' : ''}</option>`).join('')}
-          </select>
+          ${picker(`id="run-msg-target" class="select-sm" title="Получатель в команде"`, `${memberIds.map((id) => `<option value="${escapeHTML(id)}" ${defaultTarget === id ? 'selected' : ''}>@${escapeHTML(id)}${id === r.entry_agent_id ? ' (вход)' : ''}</option>`).join('')}`, `Получатель в команде`)}
           <textarea id="run-msg-input" rows="1" placeholder="${placeholder}" title="${escapeHTML(composerPlaceholder)}"></textarea>
           <label class="interrupt-label ${!isActivelyRunning ? 'disabled' : ''}" title="Прервать текущий ход выбранного агента и доставить сообщение немедленно с высоким приоритетом">
             <input id="run-msg-interrupt" type="checkbox" ${!isActivelyRunning ? 'disabled' : ''}>
@@ -829,7 +858,7 @@ function renderRunComposer(r, memberIds, isActivelyRunning) {
 function renderTeamRoomView() {
   const r = state.activeRun;
   const teamDef = state.catalog.teams.find((t) => t.id === r.team_id);
-  const adjacency = (teamDef && teamDef.adjacency) || {};
+
   const agentsMap = r.agents || {};
   const memberIds = [...new Set([
     ...(teamDef?.members || []).map(m => m.id),
@@ -842,8 +871,8 @@ function renderTeamRoomView() {
 
   const artifactsListHTML = state.runArtifacts.map(a => `
     <button class="artifact-chip" aria-pressed="${a.name === state.selectedArtifactName}" data-action="select-artifact"
-      title="${escapeHTML(a.summary || '')}" data-name="${escapeHTML(a.name)}">${icon('file')}
-      <span>${escapeHTML(a.name)} · рев. ${Number(a.revision)}
+      title="${escapeHTML(a.summary || '')}" data-name="${escapeHTML(a.name)}">§
+      <span>${escapeHTML(a.name)} · rev ${Number(a.revision)}
         <small>@${escapeHTML(a.author || 'team')}${a.summary ? ' · ' + escapeHTML(a.summary) : ''}</small>
       </span>
     </button>`).join('');
@@ -856,7 +885,9 @@ function renderTeamRoomView() {
       <div class="artifact-viewer-toolbar">
         <span style="font-family:var(--font-mono);font-size:11.5px;font-weight:700;">Рев. ${Number(art.revision)} · @${escapeHTML(art.author || 'team')}</span>
         <div style="display:flex;gap:4px;">
-          <button type="button" class="btn btn-xs" data-action="toggle-artifact-raw">${state.artifactRawMode ? 'Разметка' : 'Исходник'}</button>
+          <div class="switch"><button type="button" data-action="artifact-doc" aria-pressed="${!state.artifactRawMode}">Документ</button>
+            <button type="button" data-action="toggle-artifact-raw" aria-pressed="${state.artifactRawMode}">Raw MD</button></div>
+          <button class="btn btn-xs" data-action="wide" title="Развернуть или свернуть документ">${state.artWide?'⤡':'⤢'}</button>
           <button type="button" class="btn btn-xs" data-action="copy-artifact">Копировать</button>
           <a class="btn btn-xs" href="${escapeHTML(downloadUrl)}" download="${escapeHTML(art.name)}" style="text-decoration:none;">Скачать</a>
         </div>
@@ -877,61 +908,64 @@ function renderTeamRoomView() {
   const id = state.runAgentFilter;
   const mode = state.mode;
   const modes = [
-    ['split','split','Сплит'], ['graph','nodes','Граф'],
+    ['split','split','Сплит'], ['graph','nodes','Полный граф'],
     ['stream','stream','Лента'], ['artifacts','files',`Артефакты (${state.runArtifacts.length})`]
   ];
-  const hasSourceChat = Boolean(r.source_chat_id && state.chats.some((c) => c.id === r.source_chat_id));
+  const hasSourceChat = Boolean(r.source_chat_id);
 
   return `<header class="run-header">
     <div class="row">
       <div class="run-title-group">
         ${hasSourceChat ? `<button type="button" class="btn btn-sm btn-back-chat" data-action="jump-chat" data-id="${escapeHTML(r.source_chat_id)}" title="Вернуться в чат-куратор">← К чату</button>` : ''}
-        ${indicator(r.status)}
+        <small class="sheet-id">${sessionCode('runs',r.id)}</small>${indicator(r.status)}
         <strong title="${escapeHTML(r.team_name || r.team_id)}">${escapeHTML(r.team_name || r.team_id)}</strong>
       </div>
       <div class="run-actions">
-          <select id="live-run-autonomy" class="select-sm" aria-label="Доступ команды" title="Переключить режим доступа для всех ролей">
-            ${runAutonomy === 'mixed' ? `<option value="mixed" selected disabled>По ролям (смешанный)</option>` : ''}
+          ${picker(`id="live-run-autonomy" class="select-sm" aria-label="Доступ команды" title="Переключить режим доступа для всех ролей"`, `${runAutonomy === 'mixed' ? `<option value="mixed" selected disabled>По ролям (смешанный)</option>` : ''}
             <option value="full-auto" ${runAutonomy === 'full-auto' ? 'selected' : ''}>Полный доступ (всем)</option>
             <option value="workspace-auto" ${runAutonomy === 'workspace-auto' ? 'selected' : ''}>Рабочая папка (всем)</option>
-            <option value="supervised" ${runAutonomy === 'supervised' ? 'selected' : ''}>С подтверждением (всем)</option>
-          </select>
+            <option value="supervised" ${runAutonomy === 'supervised' ? 'selected' : ''}>С подтверждением (всем)</option>`, `Переключить режим доступа для всех ролей`)}
           ${[[isActivelyRunning,'pause','Пауза'],[isPaused,'resume','Продолжить'],
             [r.status === 'running','wrapup','Итог'],[!isTerminal,'stop','Стоп']]
             .filter(([enabled]) => enabled).map(([,op,label]) =>
               `<button class="btn btn-sm" data-action="run-ctrl" data-op="${op}" aria-label="${label}" title="${label}${op === 'wrapup' ? ' — остановить второстепенных агентов и запросить финальный отчёт' : ''}">${icon(op)} ${label}</button>`).join('')}
       </div>
     </div>
+    <div class="row">
+      <div class="switch">${modes.map(([key,glyph,label]) =>
+        `<button data-action="mode" data-mode="${key}" aria-pressed="${mode === key}">${icon(glyph)} ${label}</button>`).join('')}</div>
+      <div class="row"><button data-action="room-metrics" aria-pressed="${!!state.roomMetrics}">Σ Метрики</button>
+      <div class="run-kpis">
+        <span>${icon('clock')} <strong id="run-elapsed-timer">${escapeHTML(formatDuration(computeRunElapsedMs(r)))}</strong></span>
+        <span><strong>${Number(r.metrics?.total_turns || 0)}</strong> ходов</span>
+        <span ${state.roomMetrics?"":"hidden"}><strong>${Number(r.metrics?.total_tool_calls || 0)}</strong> вызовов</span>
+        <span ${state.roomMetrics?"":"hidden"}><strong>${Number(r.metrics?.total_tokens || 0).toLocaleString('ru-RU')}</strong> токенов</span>
+      </div></div>
+    </div>
+    </header>
+    <div class="run-cockpit ${mode} ${state.artWide?"wide":""}">
+      ${['split','graph'].includes(mode) ? `<div class="room-sheet">
     <div class="task-brief" data-goal-brief data-action="goal" aria-expanded="${state.expanded}">
-      <div class="goal" id="goal-text"><span>${escapeHTML(r.goal)}</span></div>
+      <div class="brief-label">Задача</div><div class="goal" id="goal-text"><span>${escapeHTML(r.goal)}</span></div>
       <button class="goal-toggle" aria-controls="goal-text" aria-expanded="${state.expanded}">
         <span>${state.expanded ? 'Свернуть' : 'Развернуть весь промпт'}</span>${icon('down')}
       </button>
     </div>
-    <div class="row">
-      <div class="switch">${modes.map(([key,glyph,label]) =>
-        `<button data-action="mode" data-mode="${key}" aria-pressed="${mode === key}">${icon(glyph)} ${label}</button>`).join('')}</div>
-      <div class="run-kpis">
-        <span>${icon('clock')} <strong id="run-elapsed-timer">${escapeHTML(formatDuration(computeRunElapsedMs(r)))}</strong></span>
-        <span><strong>${Number(r.metrics?.total_turns || 0)}</strong> ходов</span>
-        <span><strong>${Number(r.metrics?.total_tool_calls || 0)}</strong> вызовов</span>
-        <span><strong>${Number(r.metrics?.total_tokens || 0).toLocaleString('ru-RU')}</strong> токенов</span>
-      </div>
-    </div>
-    </header>
-    <div class="run-cockpit ${mode}">
-      ${['split','graph'].includes(mode) ? graph(r, memberIds, adjacency, state.runEvents, id) : ''}
+        ${graph(r,teamDef,state.runEvents,id)}
+        ${mode==='split' && selectedAgentSnap ? `<h4>Журнал передач</h4><div class="team-history">${renderRunFeed(r,state.runEvents,'all')}</div>`:''}
+      </div>` : ''}
       ${mode === 'artifacts' ? `<section class="artifacts-pane">
         <div class="artifacts-hdr"><div class="artifacts-tabs">${artifactsListHTML}</div>
           <button data-action="close-artifacts" aria-label="Закрыть артефакты" title="Закрыть артефакты">${icon('close')}</button></div>
         ${viewerHTML}</section>` : ''}
+      ${mode==='split'?splitter('side'):mode==='artifacts'?splitter('art'):''}
       ${mode !== 'graph' ? `<div class="feed-pane">
         <div class="feed-filter-banner">
-          ${id === 'all' ? `<strong>${icon('stream')} Активность команды</strong>` : `
+          ${id === 'all' ? `<strong>${icon('stream')} Журнал передач</strong>` : `
           <button class="btn btn-sm" data-action="filter-agent" data-agent="all" title="Вернуться к общей ленте">${icon('close')} @${escapeHTML(id)}</button>
           <div class="switch">
-            <button data-action="trace" aria-pressed="${!state.configure}">Ход работы</button>
-            <button data-action="configure" aria-pressed="${state.configure}">Настройки роли</button>
+            <button data-action="trace" aria-pressed="${!state.configure}">Журнал</button>
+            <button data-action="configure" aria-pressed="${state.configure}">Инспектор</button>
           </div>`}
         </div>
         ${state.configure && selectedAgentSnap ? `<form id="configure" class="feed-stream">
@@ -950,15 +984,18 @@ function bindTopbarEvents() {
   document.querySelectorAll('.top-tab').forEach((btn) => {
     btn.addEventListener('click', async () => {
       document.getElementById('toast-container').replaceChildren();
-      if (state.tab !== 'library') state.lastWorkspace = state.tab;
-      state.tab = btn.dataset.nav === 'library' ? 'library' : state.lastWorkspace || 'chats';
-      if (state.tab === 'runs' && !state.activeRunId && state.runs.length > 0) {
-        await selectRun(state.runs[0].id);
-        return;
+      const tab=btn.dataset.nav;
+      if (tab==='chats') {
+        const id=state.activeChatId || state.chats[0]?.id;
+        if (id) return selectChat(id);
+        state.creatingChat=true;
+      } else if (tab==='runs') {
+        const id=state.activeRunId || state.runs[0]?.id;
+        if (id) return selectRun(id);
+        state.creatingRun=true;
       }
-      if (state.tab === 'runs' && state.runs.length === 0) {
-        state.creatingRun = true;
-      }
+      state.tab=tab;
+      if (tab!=='library') state.sidebarTab=tab;
       if (state.tab === 'library' && !state.selectedEntityId && !state.creatingEntity) {
         selectLibraryEntity(state.libraryKind, null);
       }
@@ -978,13 +1015,31 @@ function bindDelegatedEvents() {
       case 'refresh-quota':
         await refreshQuota();
         break;
-      case 'collapse':
-        document.getElementById('sidebar').classList.toggle('collapsed');
+      case 'room-metrics':
+        state.roomMetrics=!state.roomMetrics;
+        target.setAttribute('aria-pressed',state.roomMetrics);
+        document.querySelectorAll('.run-kpis span:nth-child(n+3)').forEach(el=>el.hidden=!state.roomMetrics);
         break;
-      case 'theme': {
-        const html = document.documentElement;
-        html.dataset.theme = html.dataset.theme === 'light' ? 'dark' : 'light';
-        localStorage.setItem('harness_theme',html.dataset.theme);
+      case 'metrics':
+        target.setAttribute('aria-pressed', document.body.classList.toggle('metrics'));
+        break;
+      case 'wide':
+        state.artWide = !state.artWide;
+        renderMainStage();
+        break;
+      case 'sheet-node': {
+        const sheet=target.closest('.drawing');
+        for (const node of sheet.querySelectorAll('.node')) {
+          node.classList.toggle('selected',node===target);
+          node.setAttribute('aria-pressed',node===target);
+        }
+        const selector=`[data-role="${CSS.escape(target.dataset.agent)}"]`;
+        const role=document.querySelector('#form-create-run '+selector+',.library-card '+selector);
+        if (role) {
+          role.scrollIntoView({block:'nearest'});
+          role.querySelector('.pick')?.focus({preventScroll:true});
+          role.parentElement.querySelectorAll('[data-role]').forEach(el=>el.classList.toggle('chosen',el===role));
+        }
         break;
       }
       case 'sessions':
@@ -1005,7 +1060,8 @@ function bindDelegatedEvents() {
         renderMainStage();
         break;
       case 'grant-all':
-        target.form.querySelectorAll('[data-field=autonomy]').forEach(el => el.value='full-auto');
+        target.form.querySelectorAll('[data-field=autonomy]').forEach(el => setPickerValue(el,'full-auto'));
+        previewLaunch();
         break;
       case 'copy-code': {
         const block = target.closest('.md-codeblock');
@@ -1079,23 +1135,23 @@ function bindDelegatedEvents() {
         const curatorPersona = state.catalog.personas.find((x) => x.id === 'curator');
         const tiers = getActiveProfileTiers();
         const frontier = tiers && tiers.frontier;
-        if (frontier && backendSel && Array.from(backendSel.options).some((o) => o.value === frontier.backend)) {
-          backendSel.value = frontier.backend;
+        if (frontier && backendSel && Array.from(backendSel.parentElement.querySelector('template').content.querySelectorAll('option')).some((o) => o.value === frontier.backend)) {
+          setPickerValue(backendSel, frontier.backend);
           state.chatExplicitBackend = frontier.backend;
           if (modelSel) {
             const preferredModel = frontier.model || defaultModelForBackend(frontier.backend);
-            modelSel.innerHTML = renderBackendModelOptionsHTML(frontier.backend, preferredModel);
+            replaceOptions(modelSel, renderBackendModelOptionsHTML(frontier.backend, preferredModel));
             state.chatExplicitModel = modelSel.value;
           }
         }
         if (personaSel && curatorPersona) {
-          personaSel.value = 'curator';
+          setPickerValue(personaSel, 'curator');
         }
         if (autonomySel) {
-          autonomySel.value = 'full-auto';
+          setPickerValue(autonomySel, 'full-auto');
         }
         if (effortSel) {
-          effortSel.value = 'high';
+          setPickerValue(effortSel, 'high');
         }
         const targetSkills = new Set(['harness-meta', ...((curatorPersona && curatorPersona.suggested_skills) || [])]);
         form.querySelectorAll('input[name="chat-skill"]').forEach((cb) => {
@@ -1137,16 +1193,21 @@ function bindDelegatedEvents() {
       }
       case 'filter-agent':
         state.configure = false;
-        if (state.mode === 'graph') state.mode = 'split';
+        if (state.mode === 'graph') setMode('split');
         state.runAgentFilter = target.dataset.agent || 'all';
         state.runMsgTarget = state.runAgentFilter !== 'all' ? state.runAgentFilter : '';
         renderMainStage();
         break;
+      case 'chat-artifact':
+        await selectRun(target.dataset.id);
+        if (state.tab==='runs' && state.activeRun?.id===target.dataset.id) openArtifact(target.dataset.name);
+        break;
       case 'select-artifact':
         openArtifact(target.dataset.name);
         break;
+      case 'artifact-doc':
       case 'toggle-artifact-raw':
-        state.artifactRawMode = !state.artifactRawMode;
+        state.artifactRawMode = action==='toggle-artifact-raw';
         renderMainStage();
         break;
       case 'copy-artifact':
@@ -1331,15 +1392,16 @@ function bindDelegatedEvents() {
       e.target.form.querySelector('.builder').innerHTML = builder(state.catalog.teams.find(t => t.id === e.target.value));
     }
     if (e.target.dataset.field === 'backend') {
-      e.target.closest('.role').querySelector('[data-field=model]').parentElement.outerHTML = models(e.target.value);
+      e.target.closest('.role').querySelector('[data-field=model]').closest('label').outerHTML = models(e.target.value);
     }
+    if (e.target.form?.id==='form-create-run') previewLaunch();
     if (e.target && e.target.id === 'chat-backend') {
       const nextBackend = e.target.value || 'agy';
       state.chatExplicitBackend = nextBackend;
       state.chatExplicitModel = defaultModelForBackend(nextBackend);
       const modelSel = document.getElementById('chat-model');
       if (modelSel) {
-        modelSel.innerHTML = renderBackendModelOptionsHTML(nextBackend, state.chatExplicitModel);
+        replaceOptions(modelSel, renderBackendModelOptionsHTML(nextBackend, state.chatExplicitModel));
       }
     }
     if (e.target && e.target.id === 'chat-model') {
@@ -1349,7 +1411,7 @@ function bindDelegatedEvents() {
         if (custom && custom.trim()) {
           state.chatExplicitModel = custom.trim();
         }
-        e.target.innerHTML = renderBackendModelOptionsHTML(bk, state.chatExplicitModel || defaultModelForBackend(bk));
+        replaceOptions(e.target, renderBackendModelOptionsHTML(bk, state.chatExplicitModel || defaultModelForBackend(bk)));
       } else {
         state.chatExplicitModel = e.target.value;
       }
@@ -1361,7 +1423,7 @@ function bindDelegatedEvents() {
         const nextModel = (state.activeChat && state.activeChat.backend === nextBackend)
           ? state.activeChat.model
           : defaultModelForBackend(nextBackend);
-        liveModelSel.innerHTML = renderBackendModelOptionsHTML(nextBackend, nextModel);
+        replaceOptions(liveModelSel, renderBackendModelOptionsHTML(nextBackend, nextModel));
       }
     }
     if (e.target && e.target.id === 'live-chat-model') {
@@ -1370,7 +1432,7 @@ function bindDelegatedEvents() {
         const fallback = (state.activeChat && state.activeChat.model) || defaultModelForBackend(bk);
         const custom = window.prompt('Введите ID модели:', fallback);
         const chosen = (custom && custom.trim()) ? custom.trim() : fallback;
-        e.target.innerHTML = renderBackendModelOptionsHTML(bk, chosen);
+        replaceOptions(e.target, renderBackendModelOptionsHTML(bk, chosen));
       }
     }
     if (['live-chat-model', 'live-chat-effort', 'live-chat-backend'].includes(e.target.id)) {
@@ -1400,13 +1462,13 @@ function bindDelegatedEvents() {
       });
       const autonomySel = document.getElementById('chat-autonomy');
       if (autonomySel) {
-        autonomySel.value = p?.default_autonomy
+        setPickerValue(autonomySel, p?.default_autonomy
           ? normalizeAutonomyUI(p.default_autonomy)
-          : getSystemDefaultAutonomy();
+          : getSystemDefaultAutonomy());
       }
       const effortSel = document.getElementById('chat-effort');
       if (effortSel && p?.default_effort) {
-        effortSel.value = p.default_effort;
+        setPickerValue(effortSel, p.default_effort);
       }
       if (form) syncCuratorPresetButton(form);
     }

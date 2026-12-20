@@ -1,5 +1,6 @@
 import { escapeHTML } from './markdown.js';
 
+export const effortNames = {low:'Низкое',medium:'Среднее',high:'Высокое',xhigh:'Максимальное'};
 export const providerNames = { agy: 'Google Antigravity', codex: 'OpenAI Codex' };
 export const accessNames = {
   'workspace-auto': 'Рабочая папка',
@@ -156,6 +157,9 @@ export function toolLabel(name) {
   const raw = String(name || '');
   const base = raw.replace(/^.*__/, '');
   const labels = {
+    inspect_ui: 'Проверка интерфейса',
+    go_test: 'Тесты Go',
+    run_command: 'Команда терминала',
     team_send: 'Сообщение команде',
     team_ask_user: 'Вопрос пользователю',
     team_list_members: 'Состав команды',

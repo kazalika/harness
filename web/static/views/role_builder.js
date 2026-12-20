@@ -1,12 +1,13 @@
+import {picker} from './picker.js';
 import { escapeHTML as esc } from '../markdown.js';
 import { icon } from '../icons.js';
-import { state, providerNames, accessNames, getActiveProfileTiers, getAllAvailableModels, getModelsForBackend, defaultModelForBackend } from '../api.js';
+import { state, effortNames, providerNames, accessNames, getActiveProfileTiers, getAllAvailableModels, getModelsForBackend, defaultModelForBackend } from '../api.js';
 
 function field(key, label, value, options, labels = {}) {
   const base = options.filter(Boolean);
   const choices = value && !base.includes(value) ? [value, ...base] : [...new Set(base)];
-  return `<label>${label}<select data-field="${key}">${choices.map(v =>
-    `<option value="${esc(v)}" ${v === value ? 'selected' : ''}>${esc(Object.hasOwn(labels,v) ? labels[v] : v)}</option>`).join('')}</select></label>`;
+  return `<label>${label}${picker(`data-field="${key}"`, `${choices.map(v =>
+    `<option value="${esc(v)}" ${v === value ? 'selected' : ''}>${esc(Object.hasOwn(labels,v) ? labels[v] : v)}</option>`).join('')}`, `${label}`)}</label>`;
 }
 
 export function models(backend, model) {
@@ -23,7 +24,7 @@ export function roleCard(m, team) {
     ${field('persona_id','Персона',persona,state.catalog.personas.map(p=>p.id))}
     ${field('backend','Провайдер',backend,['agy','codex',...getAllAvailableModels().map(m=>m.backend)],providerNames)}
     ${models(backend,model)}
-    ${field('effort','Усилие',m.effort || tier.effort || 'medium',['low','medium','high','xhigh'])}
+    ${field('effort','Усилие',m.effort || tier.effort || 'medium',Object.keys(effortNames),effortNames)}
     ${field('autonomy','Доступ',m.autonomy || team?.defaults?.autonomy || 'workspace-auto',Object.keys(accessNames),accessNames)}
   </section>`;
 }

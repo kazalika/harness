@@ -37,3 +37,7 @@ make test     # CGO_ENABLED=0 go test -count=1 ./...
 make build    # Сборка ./bin/harness
 make cross    # Проверка кросс-компиляции linux/amd64, linux/arm64, darwin/arm64, darwin/amd64
 ```
+
+## 4. Обязательный протокол релизов (Release Rules)
+
+Следуй [регламенту релизов](docs/RELEASE.md). Перед публикацией выполни `make release-check` и получи явный статус `APPROVED` от `critic-security` для публикуемого коммита. При изменениях повтори обе проверки.

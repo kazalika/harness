@@ -303,6 +303,7 @@ func (s *Server) buildRoutes() http.Handler {
 
 	// System & Catalog
 	apiMux.HandleFunc("GET /api/system/status", s.handleSystemStatus)
+	apiMux.HandleFunc("GET /api/files/peek", s.handleFilePeek)
 	apiMux.HandleFunc("POST /api/system/profile-set", s.handleSetProfileSet)
 	apiMux.HandleFunc("POST /api/system/autonomy", s.handleSetSystemAutonomy)
 	apiMux.HandleFunc("GET /api/catalog", s.handleGetCatalog)

@@ -1,0 +1,72 @@
+id: ui-triad
+name: "Кросс-модельная дизайн-триада (Claude + Codex + Gemini)"
+description: "Тройка для высококлассной разработки и пересадки интерфейсов: Claude Opus 5.5 проектирует типографику и спецификацию UI, Codex GPT-6.3-Astra реализует фронтенд/бэкенд и тесты, а Gemini 4 Carbon проводит мультимодальную приёмку в Chromium."
+
+entry: typographer
+
+topology:
+  mode: directed
+  edges:
+    - typographer <-> engineer
+    - engineer <-> visual_judge
+    - typographer <-> visual_judge
+
+defaults:
+  autonomy: full-access
+  unattended: false
+  stop_condition: on_complete
+  budgets:
+    max_wall_time: 60m
+    max_total_turns: 16
+    max_tool_calls: 420
+    min_quota_remaining_pct: 20
+    wrapup_reserve_time: 6m
+    wrapup_reserve_turns: 2
+    max_concurrency: 1
+    max_active_processes: 2
+    max_unproductive_pairs: 3
+
+members:
+  - id: typographer
+    persona: aesthetic-typographer
+    backend: agy
+    model: "Claude Opus 5.5"
+    effort: high
+    session_scope: persistent
+    workspace_mode: shared
+    workspace_access: readonly
+    can_complete: false
+    skills:
+      - agent-chat-ux-lab
+      - anti-slop-interface-craft
+      - emil-motion-craft
+
+  - id: engineer
+    persona: frontend-craftsman
+    backend: codex
+    model: "gpt-6.3-astra"
+    effort: high
+    autonomy: full-access
+    session_scope: persistent
+    workspace_mode: shared
+    workspace_access: readwrite
+    can_complete: false
+    skills:
+      - agent-chat-ux-lab
+      - anti-slop-interface-craft
+      - emil-motion-craft
+      - ui-visual-inspector
+
+  - id: visual_judge
+    persona: ui-critic
+    backend: agy
+    model: "Gemini 4 Carbon"
+    effort: high
+    session_scope: persistent
+    workspace_mode: shared
+    workspace_access: readonly
+    can_complete: true
+    skills:
+      - agent-chat-ux-lab
+      - anti-slop-interface-craft
+      - ui-visual-inspector
