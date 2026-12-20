@@ -438,6 +438,11 @@ func mergeMemberOverride(base, patch store.RunMemberOverride, clearAutonomy bool
 
 // StartRun initializes and starts an autonomous or interactive Team Run.
 func (e *Engine) StartRun(ctx context.Context, params StartRunParams) (*store.RunRecord, error) {
+	if !e.beginRunChange() {
+		return nil, ErrDraining
+	}
+	defer e.drain.changes.Done()
+
 	e.teamMu.RLock()
 	defer e.teamMu.RUnlock()
 	team, ok := e.ws.GetTeam(strings.TrimSpace(params.TeamID))
@@ -923,6 +928,12 @@ func (rt *runRuntime) isTerminalOrCompleting() bool {
 
 // stepDispatch inspects queues and budgets, spawns eligible turn goroutines, and returns true if the run loop should exit.
 func (rt *runRuntime) stepDispatch(ctx context.Context) bool {
+	gate := &rt.engine.drain.dispatch
+	gate.RLock()
+	defer gate.RUnlock()
+	if rt.engine.Draining() {
+		return false
+	}
 	rt.mu.Lock()
 	if rt.status.IsTerminal() ||
 		rt.status == store.RunStatusPaused ||
@@ -1082,7 +1093,8 @@ func (rt *runRuntime) stepDispatch(ctx context.Context) bool {
 			"count":       len(msgIDs),
 		})
 		rt.turnWg.Add(1)
-		go rt.executeAgentTurn(ctx, job.ag, job.batch)
+		turnCtx, finish, _ := rt.engine.admit(ctx, "@"+job.ag.id)
+		go func() { defer finish(); rt.executeAgentTurn(turnCtx, job.ag, job.batch) }()
 	}
 
 	return false
@@ -1200,6 +1212,9 @@ func (rt *runRuntime) executeAgentTurn(runCtx context.Context, ag *agentRuntime,
 
 	sess, hydratedBrief, err := rt.prepareAgentSession(runCtx, ag)
 	if err != nil {
+		if runCtx.Err() != nil && rt.engine.Draining() {
+			return
+		}
 		_, _ = rt.engine.store.AppendRunEvent(rt.runID, "agent_session_error", ag.id, map[string]string{"error": err.Error()})
 		rt.finalizeRun(store.RunStatusFailed, "adapter_error", fmt.Sprintf("Agent %s failed to start session: %v", ag.id, err), nil)
 		return
@@ -2270,6 +2285,11 @@ func (e *Engine) WaitForRun(ctx context.Context, runID string) (*store.RunRecord
 // If the run is already completed, stopped, failed, paused, or waiting_user on disk, SendUserMessage
 // automatically wakes the team up with fresh round budgets while preserving all ProviderSessionIDs and board artifacts.
 func (e *Engine) SendUserMessage(ctx context.Context, runID, targetAgentID, text string, interrupt bool) error {
+	if !e.beginRunChange() {
+		return ErrDraining
+	}
+	defer e.drain.changes.Done()
+
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return fmt.Errorf("user message must not be empty")
@@ -2334,6 +2354,7 @@ func (e *Engine) SendUserMessage(ctx context.Context, runID, targetAgentID, text
 	}
 
 	updatedRec, err := e.store.MutateRun(runID, func(r *store.RunRecord) error {
+		r.AutoResumeOnBoot = false
 		r.Status = store.RunStatusRunning
 		r.PauseReason = ""
 		r.CompletedAt = nil
@@ -2445,6 +2466,7 @@ func (e *Engine) sendUserMessageActive(ctx context.Context, rt *runRuntime, runI
 
 	if statusResetToRunning {
 		_, _ = e.store.MutateRun(runID, func(r *store.RunRecord) error {
+			r.AutoResumeOnBoot = false
 			r.Status = store.RunStatusRunning
 			r.PauseReason = ""
 			return nil
@@ -2501,6 +2523,10 @@ func (e *Engine) pauseRunWithStatus(runID string, pauseStatus store.RunStatus, r
 	var cancelLoop context.CancelFunc
 
 	rt.mu.Lock()
+	if reason == "upgrade" && rt.status != store.RunStatusRunning && rt.status != store.RunStatusWrappingUp {
+		rt.mu.Unlock()
+		return e.store.GetRun(runID)
+	}
 	if pauseStatus == store.RunStatusPausedQuota {
 		if rt.status != store.RunStatusRunning || rt.pendingCompletion != nil {
 			rt.mu.Unlock()
@@ -2539,6 +2565,7 @@ func (e *Engine) pauseRunWithStatus(runID string, pauseStatus store.RunStatus, r
 	e.mcpSrv.UnregisterRun(runID)
 
 	rec, err := e.store.MutateRun(runID, func(r *store.RunRecord) error {
+		r.AutoResumeOnBoot = reason == "upgrade"
 		r.Status = pauseStatus
 		r.PauseReason = reason
 		r.Metrics.WallTimeMs = wallMs
@@ -2568,6 +2595,11 @@ func (e *Engine) pauseRunWithStatus(runID string, pauseStatus store.RunStatus, r
 // ResumeRun resumes a paused, crash-interrupted, waiting_user, stopped, or failed Team Run,
 // recovering undelivered inbox messages from events.jsonl and supporting cross-provider ProfileSet switching via ContextHydrator.
 func (e *Engine) ResumeRun(ctx context.Context, runID string, profileSetOverride string) (*store.RunRecord, error) {
+	if !e.beginRunChange() {
+		return nil, ErrDraining
+	}
+	defer e.drain.changes.Done()
+
 	e.wakeMu.Lock()
 	defer e.wakeMu.Unlock()
 
@@ -2603,6 +2635,7 @@ func (e *Engine) ResumeRun(ctx context.Context, runID string, profileSetOverride
 	}
 
 	updatedRec, err := e.store.MutateRun(runID, func(r *store.RunRecord) error {
+		r.AutoResumeOnBoot = false
 		r.Status = store.RunStatusRunning
 		r.PauseReason = ""
 		r.CompletedAt = nil

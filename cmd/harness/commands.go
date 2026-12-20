@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -11,9 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"harness/internal/adapter"
 	"harness/internal/config"
@@ -21,6 +25,7 @@ import (
 	"harness/internal/mcp"
 	"harness/internal/server"
 	"harness/internal/store"
+	"harness/internal/upgrade"
 	"harness/templates"
 )
 
@@ -326,8 +331,18 @@ func (e *cliEnv) cmdUp(ctx context.Context, args []string, defaultOpen bool) int
 		port = *portFlag
 	}
 
+	hot := os.Getenv("HARNESS_HOT_RESTART") == "1"
+	if hot {
+		port, err = strconv.Atoi(os.Getenv("HARNESS_HOT_PORT"))
+		if err != nil || port <= 0 || port > 65535 {
+			return 1
+		}
+		os.Unsetenv("HARNESS_HOT_RESTART")
+		os.Unsetenv("HARNESS_HOT_PORT")
+		*openFlag = false
+	}
 	// If daemon is already running (either on state/daemon.port or requested port), attach cleanly!
-	if *portFlag < 0 {
+	if !hot && *portFlag < 0 {
 		if _, activePort, alive := probeWorkspaceDaemon(ctx, st, port, authToken); alive {
 			bootstrapURL := fmt.Sprintf("http://127.0.0.1:%d/auth/bootstrap?token=%s", activePort, authToken)
 			fmt.Fprintf(e.stdout, "Harness daemon is already running on http://127.0.0.1:%d (http://localhost:%d)\n", activePort, activePort)
@@ -339,7 +354,7 @@ func (e *cliEnv) cmdUp(ctx context.Context, args []string, defaultOpen bool) int
 			}
 			return 0
 		}
-	} else if port > 0 {
+	} else if !hot && port > 0 {
 		if _, alive := probeRunningDaemon(ctx, port, authToken); alive {
 			bootstrapURL := fmt.Sprintf("http://127.0.0.1:%d/auth/bootstrap?token=%s", port, authToken)
 			fmt.Fprintf(e.stdout, "Harness daemon is already running on http://127.0.0.1:%d (http://localhost:%d)\n", port, port)
@@ -355,7 +370,7 @@ func (e *cliEnv) cmdUp(ctx context.Context, args []string, defaultOpen bool) int
 
 	// On WSL2 (when not in unit tests), automatically detect Windows Hyper-V excluded port ranges (like 4614-4713)
 	// that prevent Windows wslrelay.exe from binding localhost:<port> on the Windows host!
-	if len(e.testAdapters) == 0 && port > 0 {
+	if !hot && len(e.testAdapters) == 0 && port > 0 {
 		if safePort, note := resolveWSLSafePort(port); safePort != port {
 			fmt.Fprintln(e.stdout, note)
 			port = safePort
@@ -377,10 +392,18 @@ func (e *cliEnv) cmdUp(ctx context.Context, args []string, defaultOpen bool) int
 		fmt.Fprintf(e.stdout, "Recovered %d interrupted Team Run(s) -> paused_interrupted (resumable in Web UI / CLI).\n", len(recovered))
 	}
 
+	path, err := upgrade.Executable()
+	if err != nil {
+		fmt.Fprintln(e.stderr, err)
+		return 1
+	}
 	srv, err := server.New(server.Options{
-		Engine:    eng,
-		Port:      port,
-		AuthToken: authToken,
+		Executable: path,
+		Version:    harnessVersion,
+		Hot:        hot,
+		Engine:     eng,
+		Port:       port,
+		AuthToken:  authToken,
 	})
 	if err != nil {
 		fmt.Fprintf(e.stderr, "server init failed: %v\n", err)
@@ -388,6 +411,10 @@ func (e *cliEnv) cmdUp(ctx context.Context, args []string, defaultOpen bool) int
 	}
 
 	ln, err := srv.Listen()
+	for n := 0; hot && n < 5 && errors.Is(err, unix.EADDRINUSE); n++ {
+		time.Sleep(50 * time.Millisecond)
+		ln, err = srv.Listen()
+	}
 	if err != nil {
 		fmt.Fprintf(e.stderr, "listen on 127.0.0.1:%d failed: %v\n", port, err)
 		return 1
@@ -404,6 +431,9 @@ func (e *cliEnv) cmdUp(ctx context.Context, args []string, defaultOpen bool) int
 		serveErrCh <- srv.Serve(ln)
 	}()
 
+	if err := eng.AutoResumeAfterUpgrade(ctx); err != nil {
+		fmt.Fprintln(e.stderr, "auto-resume:", err)
+	}
 	if *openFlag && !e.noBrowser {
 		go func(u string, wslDelay bool) {
 			if wslDelay {
@@ -417,6 +447,24 @@ func (e *cliEnv) cmdUp(ctx context.Context, args []string, defaultOpen bool) int
 	}
 
 	select {
+	case <-srv.Restart():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err = srv.Shutdown(shutCtx)
+		cancel()
+		if err != nil {
+			fmt.Fprintln(e.stderr, err)
+			return 1
+		}
+		cleanupPortFile()
+		if err = srv.SaveSessions(); err != nil {
+			fmt.Fprintln(e.stderr, err)
+			return 1
+		}
+		eng.Close()
+		env := append(os.Environ(), "HARNESS_HOT_RESTART=1", "HARNESS_HOT_PORT="+strconv.Itoa(srv.Port()))
+		err = unix.Exec(path, os.Args, env)
+		fmt.Fprintln(e.stderr, "hot restart:", err)
+		return 1
 	case <-ctx.Done():
 		fmt.Fprintf(e.stdout, "\nShutting down Harness daemon...\n")
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

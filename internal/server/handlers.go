@@ -55,6 +55,8 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, allowEmpty 
 
 func mapStoreError(err error) int {
 	switch {
+	case errors.Is(err, engine.ErrDraining):
+		return http.StatusServiceUnavailable
 	case errors.Is(err, store.ErrNotFound):
 		return http.StatusNotFound
 	case errors.Is(err, store.ErrInvalidID), errors.Is(err, store.ErrInvalidArtifact):
@@ -70,6 +72,7 @@ func mapStoreError(err error) int {
 
 // SystemStatusResponse is returned by GET /api/system/status.
 type SystemStatusResponse struct {
+	UpgradeStatus
 	HomeDir           string                                    `json:"home_dir"`
 	ActiveProfileSet  string                                    `json:"active_profile_set"`
 	DefaultAutonomy   string                                    `json:"default_autonomy"`
@@ -83,6 +86,10 @@ type SystemStatusResponse struct {
 }
 
 func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("brief") == "1" {
+		writeJSON(w, 200, s.upgradeStatus(r.Context()))
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
@@ -118,6 +125,7 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 	primaryQuota, allQuotas := s.getQuotaSnapshots(ctx, activePS, profileSets, readyByBackend, refresh)
 
 	writeJSON(w, http.StatusOK, SystemStatusResponse{
+		UpgradeStatus:     s.upgradeStatus(r.Context()),
 		HomeDir:           ws.HomeDir,
 		ActiveProfileSet:  activePS,
 		DefaultAutonomy:   string(ws.EffectiveDefaultAutonomy()),
@@ -683,12 +691,18 @@ func (s *Server) handleSendChatMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	turnCtx, finish, err := s.eng.ReserveChat(s.bgCtx, chatID)
+	if err != nil {
+		writeJSONError(w, 503, err.Error())
+		return
+	}
 	s.markChatActive(chatID, 1)
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer s.markChatActive(chatID, -1)
-		res, err := s.eng.SendChatMessage(s.bgCtx, chatID, text)
+		defer finish()
+		res, err := s.eng.SendChatMessage(turnCtx, chatID, text)
 		// If SendChatMessage failed before PromptTurn emitted turn_failed, emit turn_failed so SSE subscribers see it.
 		if err != nil && res == nil {
 			_, _ = s.eng.Store().AppendChatEvent(chatID, "turn_failed", "assistant", map[string]string{"error": err.Error()})

@@ -8,9 +8,18 @@
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
+  <section id="upgrade" popover aria-labelledby="upgrade-title">
+    <strong id="upgrade-title">Версия и обновление</strong>
+    <dl><dt>В памяти</dt><dd id="memory-build"></dd><dt>На диске</dt><dd id="disk-build"></dd></dl>
+    <div role="status" id="upgrade-progress"></div>
+    <button class="btn" data-upgrade="check">Проверить релизы GitHub</button>
+    <button class="btn btn-primary" data-upgrade="github" hidden></button>
+    <button class="btn" data-upgrade="disk">Плавный перезапуск с диска</button>
+    <button class="btn" data-upgrade="force" title="Отменить текущие ходы" hidden>Перезапустить сразу</button>
+  </section>
   <div id="app-shell" class="app-shell">
     <header class="registration">
-      <div class="brand"><button data-action="collapse" title="Свернуть или показать ведомость">H/</button><strong>HARNESS</strong><span id="conn-badge" role="status"></span><small id="brand-meta">LOCAL</small></div>
+      <div class="brand"><button data-action="collapse" title="Свернуть или показать ведомость">H/</button><strong>HARNESS</strong><button id="version" popovertarget="upgrade" title="Версия и обновление" hidden></button><span id="conn-badge" role="status"></span><small id="brand-meta">LOCAL</small></div>
       <nav>
         <button class="top-tab" data-nav="chats"><small>01</small> Чат</button>
         <button class="top-tab" data-nav="runs"><small>02</small> Схема команды</button>

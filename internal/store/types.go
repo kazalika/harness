@@ -137,6 +137,7 @@ type RunMetrics struct {
 
 // RunRecord stores metadata and state for a Team Run in state/runs/<run_id>/run.json.
 type RunRecord struct {
+	AutoResumeOnBoot   bool   `json:"auto_resume_on_boot,omitempty"`
 	ID                 string `json:"id"`
 	TeamID             string `json:"team_id"`
 	TeamName           string `json:"team_name,omitempty"`

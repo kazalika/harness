@@ -1558,3 +1558,43 @@ func TestFilePeek(t *testing.T) {
 		})
 	}
 }
+
+func TestDrainRejectsMessagesAndForceCancels(t *testing.T) {
+	env := setupTestServer(t, nil)
+	ctx, finish, err := env.eng.ReserveChat(context.Background(), "chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer finish()
+	env.eng.BeginDrain(false)
+	for _, path := range []string{"/api/chats/chat/messages", "/api/runs/run/messages"} {
+		req, err := http.NewRequest("POST", env.baseURL+path, strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+env.authToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 503 {
+			t.Fatal(resp.Status)
+		}
+	}
+	if ctx.Err() != nil {
+		t.Fatal(ctx.Err())
+	}
+	env.eng.BeginDrain(true)
+	if ctx.Err() != context.Canceled {
+		t.Fatal("active turn not canceled")
+	}
+	if err := env.srv.SaveSessions(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(env.st.StateDir(), "session.token"))
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal(info, err)
+	}
+}

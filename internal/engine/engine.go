@@ -38,6 +38,7 @@ type SystemDoctorReport struct {
 
 // Engine unifies Single Chat, Team Run scheduling, MCP coordination, ContextHydrator, and Benchmarks.
 type Engine struct {
+	drain    drainState
 	ws       *config.Workspace
 	store    *store.Store
 	hydrator *ContextHydrator

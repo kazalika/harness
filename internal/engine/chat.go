@@ -378,6 +378,14 @@ func (e *Engine) SendChatMessage(ctx context.Context, chatID, text string) (*ada
 
 // runChatTurnLocked streams both human and reactive turns while turnMu is held.
 func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID, text string, human bool) (*adapter.TurnResult, error) {
+	if ctx.Value(reservedChat{}) != chatID {
+		admitted, finish, err := e.admit(ctx, chatID)
+		if err != nil {
+			return nil, err
+		}
+		defer finish()
+		ctx = admitted
+	}
 	if err := e.lifetime.Err(); err != nil {
 		return nil, err
 	}

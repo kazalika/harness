@@ -13,7 +13,7 @@ import (
 	"harness/internal/config"
 )
 
-var harnessVersion = "0.2.2"
+var harnessVersion = "0.2.3"
 
 // cliEnv carries IO streams, resolved home directory, and optional test adapter overrides.
 type cliEnv struct {
@@ -89,6 +89,8 @@ func runCLI(
 		return env.cmdDoctor(ctx, subArgs)
 	case "validate":
 		return env.cmdValidate(ctx, subArgs)
+	case "upgrade":
+		return env.cmdUpgrade(ctx, subArgs)
 	case "up":
 		return env.cmdUp(ctx, subArgs, false)
 	case "ui":
@@ -147,6 +149,7 @@ Commands:
   pack        Export, import, pull or push a portable library
   doctor      Diagnose CLI backends (agy/codex), subscription quota, git, and OS sleep settings
   validate    Validate all personas, skills, teams, topology connectivity, and portability
+  upgrade     Update and restart [--from-disk] [--tag latest|vX.Y.Z] [--now] [--offline-binary]
   up          Start the local loopback daemon (127.0.0.1:7470)
   ui          Start (or attach to) the local daemon and open the Web UI in browser
   chat        Interactive terminal Single Chat (with /model, /tier, /autonomy, /promote, /quit)

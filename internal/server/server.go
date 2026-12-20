@@ -23,12 +23,14 @@ import (
 
 // Options configures the local Harness HTTP + SSE + /mcp daemon server.
 type Options struct {
-	Engine            *engine.Engine
-	Host              string
-	Port              int // 0 binds an ephemeral port on 127.0.0.1 and updates Engine.SetMCPEndpointURL
-	AuthToken         string
-	QuotaCacheTTL     time.Duration
-	HeartbeatInterval time.Duration
+	Executable, Version string
+	Hot                 bool
+	Engine              *engine.Engine
+	Host                string
+	Port                int // 0 binds an ephemeral port on 127.0.0.1 and updates Engine.SetMCPEndpointURL
+	AuthToken           string
+	QuotaCacheTTL       time.Duration
+	HeartbeatInterval   time.Duration
 }
 
 type quotaCacheState struct {
@@ -39,6 +41,7 @@ type quotaCacheState struct {
 
 // Server serves the unified loopback REST API, SSE streams, embedded Web UI, and /mcp coordination bus.
 type Server struct {
+	up                updater
 	eng               *engine.Engine
 	host              string
 	configuredPort    int
@@ -138,6 +141,10 @@ func New(opts Options) (*Server, error) {
 		s.eng.SetMCPEndpointURL(fmt.Sprintf("http://127.0.0.1:%d/mcp", port))
 	}
 
+	if err := s.initUpgrade(opts); err != nil {
+		bgCancel()
+		return nil, err
+	}
 	s.handler = s.buildRoutes()
 	s.httpSrv = &http.Server{
 		Handler:           s.handler,
@@ -303,6 +310,8 @@ func (s *Server) buildRoutes() http.Handler {
 
 	// System & Catalog
 	apiMux.HandleFunc("GET /api/system/status", s.handleSystemStatus)
+	apiMux.HandleFunc("GET /api/system/upgrade/check", s.checkUpgrade)
+	apiMux.HandleFunc("POST /api/system/upgrade", s.startUpgrade)
 	apiMux.HandleFunc("GET /api/files/peek", s.handleFilePeek)
 	apiMux.HandleFunc("POST /api/system/profile-set", s.handleSetProfileSet)
 	apiMux.HandleFunc("POST /api/system/autonomy", s.handleSetSystemAutonomy)
@@ -343,7 +352,7 @@ func (s *Server) buildRoutes() http.Handler {
 	// Global SSE stream
 	apiMux.HandleFunc("GET /api/events", s.handleGlobalEventsSSE)
 
-	rootMux.Handle("/api/", s.withAPISecurity(apiMux))
+	rootMux.Handle("/api/", s.withAPISecurity(s.guardDrain(apiMux)))
 
 	// 4. Embedded static assets & SPA root.
 	fileServer := http.FileServer(http.FS(s.staticFS))

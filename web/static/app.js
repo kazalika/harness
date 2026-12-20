@@ -1,3 +1,4 @@
+import {syncUpgrade, refreshUpgrade, previousView} from './upgrade.js';
 import {contextField, contextPaths, workspacePaths} from './views/context.js';
 import {roleMetrics} from './views/metrics.js';
 import {saveDrafts, restoreDrafts, draftTarget, submitted} from './views/drafts.js';
@@ -58,7 +59,21 @@ async function init() {
     loadRunsList(),
   ]);
 
-  if (state.runs.length) {
+  syncUpgrade(state.system);
+  const view = previousView();
+  if (view?.tab === 'library') {
+    state.tab = 'library';
+    renderAll();
+  } else if (view?.creating && ['chats', 'runs'].includes(view.tab)) {
+    state.tab = state.sidebarTab = view.tab;
+    state.creatingChat = view.tab === 'chats';
+    state.creatingRun = view.tab === 'runs';
+    renderAll();
+  } else if (view?.tab === 'chats' && state.chats.some(c => c.id === view.id)) {
+    await selectChat(view.id);
+  } else if (view?.tab === 'runs' && state.runs.some(r => r.id === view.id)) {
+    await selectRun(view.id);
+  } else if (state.runs.length) {
     await selectRun(state.runs[0].id);
   } else if (state.chats.length > 0) {
     await selectChat(state.chats[0].id);
@@ -68,6 +83,7 @@ async function init() {
   }
 
   connectGlobalSSE();
+  setInterval(refreshUpgrade, 30000);
   setInterval(tickRunTimer, 1000);
 }
 
@@ -164,6 +180,7 @@ function connectGlobalSSE() {
   const badge = document.getElementById('conn-badge');
   globalES = new EventSource('/api/events');
   globalES.onopen = () => {
+    refreshUpgrade();
     if (badge) {
       badge.title = 'Подключено к локальному демону';
       badge.className = 'conn-badge conn-live';
@@ -179,6 +196,7 @@ function connectGlobalSSE() {
     let ev = null;
     try { ev = JSON.parse(e.data); } catch { return; }
     if (!ev) return;
+    if (ev.type === 'daemon_upgrade_status') return syncUpgrade(ev.payload);
 
     if (ev.type==='artifact_updated') chatBoards.delete(ev.target_id);
     if (ev.scope==='run' && ['message_queued','message_delivered','turn_completed','turn_cancelled_or_failed'].includes(ev.type) && state.tab==='chats') {

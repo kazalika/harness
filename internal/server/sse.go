@@ -195,8 +195,27 @@ func (s *Server) handleGlobalEventsSSE(w http.ResponseWriter, r *http.Request) {
 	defer ticker.Stop()
 
 	var localSeq int64
+	s.up.mu.Lock()
+	changed := s.up.changed
+	s.up.mu.Unlock()
 	for {
 		select {
+		case <-changed:
+			s.up.mu.Lock()
+			changed = s.up.changed
+			st := s.up.status
+			s.up.mu.Unlock()
+			st.Actors = s.eng.ActiveTurns()
+			st.Active = len(st.Actors)
+			payload, _ := json.Marshal(map[string]any{
+				"boot_id": st.Boot, "build_id": st.Build, "version": st.Version,
+				"upgrade_state": st.Phase, "upgrade_error": st.Error,
+				"actors": st.Actors, "active_turns": st.Active,
+			})
+			localSeq++
+			if writeSSEEvent(w, flusher, localSeq, store.Event{Type: "daemon_upgrade_status", Payload: payload}) != nil {
+				return
+			}
 		case <-r.Context().Done():
 			return
 		case <-s.bgCtx.Done():
