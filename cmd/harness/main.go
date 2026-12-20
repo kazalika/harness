@@ -13,7 +13,7 @@ import (
 	"harness/internal/config"
 )
 
-var harnessVersion = "0.2.0"
+var harnessVersion = "0.2.1"
 
 // cliEnv carries IO streams, resolved home directory, and optional test adapter overrides.
 type cliEnv struct {
@@ -81,6 +81,8 @@ func runCLI(
 	case "-v", "--version", "version":
 		fmt.Fprintf(stdout, "harness v%s\n", harnessVersion)
 		return 0
+	case "pack":
+		return env.cmdPack(ctx, subArgs)
 	case "init":
 		return env.cmdInit(ctx, subArgs)
 	case "doctor":
@@ -142,6 +144,7 @@ Usage:
 
 Commands:
   init        Initialize ~/.harness with starter personas, skills, and teams
+  pack        Export, import, pull or push a portable library
   doctor      Diagnose CLI backends (agy/codex), subscription quota, git, and OS sleep settings
   validate    Validate all personas, skills, teams, topology connectivity, and portability
   up          Start the local loopback daemon (127.0.0.1:7470)

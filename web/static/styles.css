@@ -1695,7 +1695,7 @@ kbd {border:1px solid var(--border-strong);padding:2px 6px;font:12px var(--font-
   #btn-refresh-quota:enabled:active {transform:scale(.92)}
   .sidebar {transition:width var(--motion),background-color var(--motion)}
   .goal {transition:max-height 220ms var(--ease)}
-  .wire,.signal,.pulse,.plane rect,.plane text {transition:stroke var(--motion),fill var(--motion)}
+  .wire,.signal,.plane rect,.plane text {transition:stroke var(--motion),fill var(--motion)}
   .monogram,.quota-track,.toast,.modal-card,.library-card,.code-editor,.role {
     transition:background-color var(--motion),color var(--motion),border-color var(--motion);
   }
@@ -1817,10 +1817,6 @@ svg .t-role {
   max-width: min(1260px, 139vh);
   margin: auto;
 }
-.pulse {
-  stroke: var(--red-25);
-  stroke-width: 5;
-}
 .wire {
   fill: none;
   stroke: currentColor;
@@ -1849,9 +1845,6 @@ svg .t-role {
 }
 .seal text {
   fill: var(--ink);
-}
-.pulse {
-  fill: var(--red);
 }
 
 @keyframes press {
@@ -2084,7 +2077,6 @@ html.resizing,html.resizing * {cursor:col-resize !important;user-select:none !im
   #picker-menu,#appearance,#pop,#peek {animation:reveal 160ms var(--ease)}
   @keyframes reveal {from {opacity:0;transform:translateY(-3px) scale(.985)}}
 }
-@media (prefers-reduced-motion:reduce) {.pulse {display:none}}
 @media(max-width:1280px) {
   html {--ledger:232px;--side:350px;--pad:12px}
   .registration nav button {padding:0 8px}
@@ -2134,3 +2126,22 @@ html.resizing,html.resizing * {cursor:col-resize !important;user-select:none !im
 .entry .indicator:empty:after {border-radius:50%;width:6px;height:6px;background:currentColor;border:0}
 .indicator:empty:after {border-radius:50%}
 .curator-run-goal {overflow-wrap:anywhere}
+
+.wire.unused {stroke-width:1;stroke-dasharray:3 5;opacity:.3}
+.wire.used {stroke-dasharray:none}
+.wire.queued {stroke:var(--blue);opacity:1;stroke-dasharray:6 3;stroke-width:2}
+.wire.live {stroke:var(--blue);opacity:1;stroke-dasharray:none;stroke-width:2.5}
+.wire.queued + .count,.node.working .t-data:last-child {fill:var(--blue)}
+.node.working .frame {stroke:var(--blue);stroke-width:2}
+.node.waiting .t-data:last-child {fill:var(--red)}
+.role-metrics,.chat-total {flex:none;min-width:0;max-height:24vh;overflow:auto;background:var(--paper-2);border-bottom:var(--border);padding:8px 12px;font:var(--sm)/1.5 var(--f-data)}
+.role-metrics table {border-collapse:collapse;width:100%;white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums}
+.role-metrics :is(td,th) {padding:3px 6px;border-bottom:var(--light)}
+.role-metrics :is(td,th):nth-child(-n+2) {text-align:left}
+.role-metrics .chosen,.draft-mark {color:var(--blue)}
+.role-metrics tfoot {font-weight:bold}
+.chat-total {margin:0 auto;width:min(100%,760px)}
+.actions > summary {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:24px}
+.chat-stream,.feed-stream {overflow-anchor:none}
+.jump-end {position:relative;height:0;flex:none;z-index:3}
+.jump-end button {position:absolute;left:50%;transform:translateX(-50%);bottom:6px;background:var(--paper-hi);color:var(--blue);border:1px solid currentColor}

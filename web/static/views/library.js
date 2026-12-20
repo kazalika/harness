@@ -75,7 +75,7 @@ defaults:
 
 members:
   - id: lead
-    persona: product-lead
+    persona: curator
     tier: reasoning
     session_scope: persistent
     workspace_mode: shared
@@ -84,7 +84,7 @@ members:
     skills: []
 
   - id: coder
-    persona: pragmatic-coder
+    persona: coder
     tier: coder
     session_scope: persistent
     workspace_mode: shared

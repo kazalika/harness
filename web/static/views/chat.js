@@ -1,3 +1,4 @@
+import {chatUsage, tokenSummary} from './metrics.js';
 import {teamSheet} from '../graph.js';
 import {picker} from './picker.js';
 import { icon } from '../icons.js';
@@ -108,14 +109,30 @@ function renderCreateChatForm() {
   `;
 }
 
-function buildChatBlocks(events) {
+const turnDisclosureState = new Map();
+let liveTurn, cursor;
+
+function rememberDisclosure(el) {
+  if (el?.dataset.disclosure) turnDisclosureState.set(el.dataset.disclosure,el.open);
+}
+document.addEventListener('toggle',e=>rememberDisclosure(e.target),true);
+
+function disclosure(b,kind,defaultOpen) {
+  if (!b.turnKey) return defaultOpen ? 'open' : '';
+  const key = b.turnKey + ':' + kind;
+  const open = turnDisclosureState.get(key) ?? defaultOpen;
+  return `data-disclosure="${escapeHTML(key)}" ${open?'open':''}`;
+}
+
+function buildChatBlocks(events,curTurn = null) {
   const blocks = [];
-  let curTurn = null;
+  let seq;
 
   const ensureTurn = (ts) => {
     if (!curTurn) {
       curTurn = {
         kind: 'assistant_turn',
+        turnKey: state.activeChat.id + ':' + seq,
         timestamp: ts,
         thought: '',
         text: '',
@@ -133,6 +150,7 @@ function buildChatBlocks(events) {
   };
 
   for (const ev of events) {
+    seq = ev.seq;
     const p = parsePayload(ev.payload);
     switch (ev.type) {
       case 'user_message':
@@ -183,6 +201,7 @@ function buildChatBlocks(events) {
         }
         break;
       }
+      case 'turn_completed':
       case 'assistant_message': {
         const t = ensureTurn(ev.timestamp);
         if (p.text) t.text = p.text;
@@ -262,10 +281,45 @@ function buildChatBlocks(events) {
         break;
     }
   }
+  liveTurn = curTurn;
+  cursor = state.chatEvents.length;
   return blocks;
 }
 
+export function updateChatTurn(stream) {
+  const batch = state.chatEvents.slice(cursor);
+  if (!batch.length) return;
+  const current = liveTurn && stream.querySelector('[data-turn="'+CSS.escape(liveTurn.turnKey)+'"]');
+  buildChatBlocks(batch,liveTurn);
+  if (!liveTurn) return;
+  if (!current) {
+    stream.querySelector('.empty-state')?.remove();
+    stream.insertAdjacentHTML('beforeend',renderChatBlock(liveTurn,state.activeChat));
+    return;
+  }
+  const body = current.querySelector(':scope > .md-body');
+  if (batch.some(e=>e.type === 'text_delta')) body.innerHTML = renderMarkdown(liveTurn.text);
+  if (batch.some(e=>e.type !== 'text_delta')) {
+    const old = current.querySelector('.actions');
+    const content = old?.querySelector('.thinking-content');
+    const pos = content?.scrollTop || 0;
+    if (content && batch.every(e=>e.type === 'thought_delta')) {
+      const followThought = content.scrollHeight-pos-content.clientHeight <= 12;
+      content.append(batch.map(e=>parsePayload(e.payload).text || '').join(''));
+      content.previousElementSibling.textContent = 'Размышления ('+liveTurn.thought.length+' симв.)';
+      if (followThought) content.scrollTop = content.scrollHeight;
+      return;
+    }
+    old?.querySelectorAll('[data-disclosure]').forEach(rememberDisclosure);
+    if (old) rememberDisclosure(old);
+    old?.remove();
+    current.querySelector('.msg-header').insertAdjacentHTML('afterend',actions(liveTurn));
+    current.querySelector('.thinking-content')?.scrollTo(0,pos);
+  }
+}
+
 function renderActiveChatView() {
+  document.querySelectorAll('[data-disclosure]').forEach(rememberDisclosure);
   const c = state.activeChat;
   const models = getAllAvailableModels();
   const backends = Array.from(new Set([c.backend, 'agy', 'codex', ...models.map((m) => m.backend)].filter(Boolean)));
@@ -297,6 +351,7 @@ function renderActiveChatView() {
       </div>
     </div>
 
+    <div class="turn-metrics chat-total">${chatUsage(state.chatEvents)}</div>
     <div id="chat-stream" class="chat-stream">
       ${streamHTML}
     </div>
@@ -423,7 +478,7 @@ function renderChatBlock(b, chat) {
   if (b.completed || b.usage) {
     const u = b.usage || {};
     const parts = [];
-    if (u.total_tokens) parts.push(`токены: ${u.total_tokens} (вход ${u.input_tokens || 0} / выход ${u.output_tokens || 0}${u.thought_tokens ? ` / мысли ${u.thought_tokens}` : ''})`);
+    if (b.usage) parts.push(tokenSummary(u));
     if (b.toolCallsCount || b.tools.length) parts.push(`вызовы: ${b.toolCallsCount || b.tools.length}`);
     if (b.durationMs != null) parts.push(`${b.durationMs} мс`);
     if (parts.length > 0) {
@@ -432,7 +487,7 @@ function renderChatBlock(b, chat) {
   }
 
   return `
-    <div class="msg-card">
+    <div class="msg-card" data-turn="${escapeHTML(b.turnKey)}">
       <div class="msg-header">
         <span class="msg-author">${time} ${escapeHTML(chat.persona_id || "Ассистент")} <span class="badge">${escapeHTML(chat.backend)} · ${escapeHTML(chat.model)}</span></span>
         ${!b.completed ? `<span class="badge badge-thinking">генерация…</span>` : ''}
@@ -479,7 +534,7 @@ export function actions(b) {
   const count=b.tools.length+Number(!!b.thought);
   if (!count) return '';
   const thinkingHTML = b.thought ? `
-    <details class="thinking-block" ${!b.completed ? 'open' : ''}>
+    <details class="thinking-block" ${disclosure(b,'thought',!b.completed)}>
       <summary>Размышления (${b.thought.length} симв.)</summary>
       <div class="thinking-content">${escapeHTML(b.thought)}</div>
     </details>
@@ -488,7 +543,7 @@ export function actions(b) {
   const toolsHTML = b.tools.length > 0 ? `
     <div class="tool-pills">
       ${b.tools.map((tc) => `
-        <details class="tool-pill">
+        <details class="tool-pill" ${disclosure(b,"tool:"+tc.id,false)}>
           <summary>
             <span>${icon('code')} ${escapeHTML(toolLabel(tc.name))}</span>
             <span>${escapeHTML(statusLabel(tc.status))}</span>
@@ -500,5 +555,5 @@ export function actions(b) {
   ` : '';
 
   const active=!b.completed && b.tools.findLast(t=>['running','in_progress'].includes(t.status));
-  return `<details class="actions" ${b.completed?'':'open'}><summary>Действия · ${count} ${active?' · '+escapeHTML(toolLabel(active.name)):''}</summary>${thinkingHTML}${toolsHTML}</details>`;
+  return `<details class="actions" ${disclosure(b,'actions',!b.turnKey && !b.completed)}><summary>${!b.completed && b.thought ? "Рассуждает… · " : ""}Действия · ${count} ${active?' · '+escapeHTML(toolLabel(active.name)):''}</summary>${thinkingHTML}${toolsHTML}</details>`;
 }

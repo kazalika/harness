@@ -82,8 +82,8 @@ def seed_demo_state(tmp_home: Path) -> None:
             "model": "Gemini 4 Carbon",
             "effort": "high",
             "tier": "frontier",
-            "persona_id": "system-architect",
-            "skills": ["harness-meta", "run-benchmarks"],
+            "persona_id": "reviewer",
+            "skills": ["harness-meta"],
             "autonomy": "workspace-auto",
             "turn_count": 2,
             "total_tool_calls": 3,
@@ -152,7 +152,7 @@ def seed_demo_state(tmp_home: Path) -> None:
                 "duration_ms": 4380,
                 "tool_calls_count": 1,
                 "usage": {
-                    "input_tokens": 2840,
+                    "input_tokens": 2840, "cached_read_tokens": 1420,
                     "output_tokens": 520,
                     "thought_tokens": 310,
                     "total_tokens": 3670,
@@ -212,7 +212,7 @@ def seed_demo_state(tmp_home: Path) -> None:
     ]
     chat_events.append({
         "seq": 9, "timestamp": "2026-12-20T09:18:15Z", "scope": "chat", "target_id": DEMO_CHAT_ID,
-        "type": "chat_spawned_run", "payload": {"run_id": DEMO_RUN_ID, "team_id": "feature-delivery"},
+        "type": "chat_spawned_run", "payload": {"run_id": DEMO_RUN_ID, "team_id": "starter-pair"},
     })
     write_jsonl(chat_dir / "events.jsonl", chat_events)
 
@@ -237,7 +237,7 @@ def seed_demo_state(tmp_home: Path) -> None:
     )
     write_jsonl(chat2_dir / "events.jsonl", [])
 
-    # 2. Rich Demo Team Run (`feature-delivery` with 5 roles in thinking/tool/hibernated/waiting_approval,
+    # 2. Rich Demo Team Run (`starter-pair` with 5 roles in thinking/tool/hibernated/waiting_approval,
     #    2 board artifacts, team_send, user question card, and Final Run Report #1)
     run_dir = state_dir / "runs" / DEMO_RUN_ID
     artifacts_dir = run_dir / "artifacts"
@@ -294,7 +294,7 @@ def seed_demo_state(tmp_home: Path) -> None:
         run_dir / "run.json",
         {
             "id": DEMO_RUN_ID,
-            "team_id": "feature-delivery",
+            "team_id": "starter-pair",
             "team_name": "Инженерная поставка фичи",
             "entry_agent_id": "lead",
             "goal": "Реализовать доску артефактов с CAS-ревизиями, строгим CSP и проверкой адаптивности Team Room. Проверить сохранение истории, доставку сообщений между участниками, управление правами и отображение состояний каждого агента. Подготовить отчёт с результатами тестирования на широких и компактных экранах и приложить снимки интерфейса.",
@@ -314,7 +314,7 @@ def seed_demo_state(tmp_home: Path) -> None:
             "agents": {
                 "lead": {
                     "agent_id": "lead",
-                    "persona_id": "product-lead",
+                    "persona_id": "curator",
                     "backend": "agy",
                     "model": "Gemini 4 Neon",
                     "effort": "high",
@@ -328,7 +328,7 @@ def seed_demo_state(tmp_home: Path) -> None:
                 },
                 "architect": {
                     "agent_id": "architect",
-                    "persona_id": "system-architect",
+                    "persona_id": "reviewer",
                     "backend": "agy",
                     "model": "Gemini 4 Carbon",
                     "effort": "high",
@@ -342,7 +342,7 @@ def seed_demo_state(tmp_home: Path) -> None:
                 },
                 "coder": {
                     "agent_id": "coder",
-                    "persona_id": "pragmatic-coder",
+                    "persona_id": "coder",
                     "backend": "codex",
                     "model": "gpt-6.3-astra",
                     "effort": "medium",
@@ -357,7 +357,7 @@ def seed_demo_state(tmp_home: Path) -> None:
                 },
                 "reviewer_arch": {
                     "agent_id": "reviewer_arch",
-                    "persona_id": "critic-architecture",
+                    "persona_id": "reviewer",
                     "backend": "agy",
                     "model": "Gemini 4 Carbon",
                     "effort": "high",
@@ -371,7 +371,7 @@ def seed_demo_state(tmp_home: Path) -> None:
                 },
                 "reviewer_sec": {
                     "agent_id": "reviewer_sec",
-                    "persona_id": "critic-security",
+                    "persona_id": "reviewer",
                     "backend": "agy",
                     "model": "Gemini 4 Carbon",
                     "effort": "high",
@@ -505,8 +505,15 @@ def seed_demo_state(tmp_home: Path) -> None:
         run_events.append({
             "seq": len(run_events) + 1, "timestamp": now_iso, "scope": "run",
             "target_id": DEMO_RUN_ID, "type": "message_queued", "agent_id": sender,
-            "payload": {"from": sender, "to": recipient, "summary": f"Сверьте реализацию с архитектурой доски. {project.as_uri()}/demo.go#L10-L25"},
+            "payload": {"message_id": recipient, "from": sender, "to": recipient, "summary": f"Сверьте реализацию с архитектурой доски. {project.as_uri()}/demo.go#L10-L25"},
         })
+    for kind, agent, payload in [
+        ("turn_completed", "lead", {"usage": {"input_tokens": 200, "cached_read_tokens": 180,
+                                             "thought_tokens": 10, "output_tokens": 40, "total_tokens": 250}}),
+        ("message_delivered", "coder", {"message_ids": ["coder"]}),
+    ]:
+        run_events.append({"seq": len(run_events)+1, "timestamp": now_iso, "scope":"run",
+                           "target_id":DEMO_RUN_ID, "type":kind, "agent_id":agent, "payload":payload})
     write_jsonl(run_dir / "events.jsonl", run_events)
 
 
@@ -682,6 +689,12 @@ def run_demo_audit(harness_bin: Path, out_dir: Path, wait_ms: int = 500, keep_te
             try:
                 context = browser.new_context(viewport={"width": 1440, "height": 900}, device_scale_factor=1)
                 page = context.new_page()
+                page.add_init_script("""window.EventSource = class extends EventSource {
+                    constructor(url) {
+                        super(url);
+                        if (url.includes('/chats/')) window.chatSource = this;
+                    }
+                }""")
                 sink: Dict[str, List[Dict[str, Any]]] = {"console": [], "pageerrors": [], "http_errors": []}
                 attach_runtime_listeners(page, sink)
 
@@ -738,6 +751,38 @@ def run_demo_audit(harness_bin: Path, out_dir: Path, wait_ms: int = 500, keep_te
                         wait_ms,
                     )
                 )
+
+                page.click('[data-action=metrics]')
+                assert '50%' in page.inner_text('.chat-total')
+                page.click('[data-action=metrics]')
+                page.fill('#chat-input', 'draft <tag>')
+                assert page.locator('.draft-mark:visible').count() == 1
+                assert page.evaluate("""async () => {
+                    const feed = document.querySelector('#chat-stream');
+                    const first = feed.firstElementChild;
+                    const actions = () => feed.querySelector('[data-turn]:last-of-type .actions') ||
+                        [...feed.querySelectorAll('.actions')].at(-1);
+                    const send = (seq,type,text) => chatSource.dispatchEvent(new MessageEvent('message',
+                        {data:JSON.stringify({seq,type,payload:{text}})}));
+                    const wait = () => new Promise(resolve=>setTimeout(resolve,120));
+                    actions().open = true;
+                    await wait();
+                    send(10,'thought_delta',' continued');
+                    await wait();
+                    if (!actions().open) return false;
+                    actions().open = false;
+                    feed.scrollTop = 0;
+                    feed.dispatchEvent(new WheelEvent('wheel',{deltaY:-40}));
+                    await wait();
+                    const top = feed.scrollTop;
+                    send(11,'thought_delta',' final');
+                    send(12,'text_delta','answer '.repeat(400));
+                    await wait();
+                    return !actions().open && actions().textContent.includes('continued final') &&
+                        first === feed.firstElementChild && feed.scrollTop === top &&
+                        !!document.querySelector('[data-action=follow]').offsetWidth;
+                }""")
+                page.click('[data-action=follow]')
 
                 def resize(key: str) -> None:
                     handle = page.locator(f'[data-resize="{key}"]')
@@ -805,8 +850,8 @@ def run_demo_audit(harness_bin: Path, out_dir: Path, wait_ms: int = 500, keep_te
 
                 def check_roles(form_selector: str) -> None:
                     form = page.locator(form_selector)
-                    pick(form.locator("[name=team_id]"), "feature-delivery")
-                    assert form.locator("[data-role]").count() == 5
+                    pick(form.locator("[name=team_id]"), "starter-pair")
+                    assert form.locator("[data-role]").count() == 2
                     coder = form.locator("[data-role=coder]")
                     pick(coder.locator("[data-field=backend]"), "codex")
                     assert coder.locator("[data-field=model]").input_value()
@@ -863,7 +908,14 @@ def run_demo_audit(harness_bin: Path, out_dir: Path, wait_ms: int = 500, keep_te
                 page.wait_for_selector("#peek .highlight")
                 assert page.locator("#peek .highlight").count() == 16
                 page.click("[data-action=close-peek]")
-                assert page.locator(".plane .pulse").count() == 3
+                assert not page.locator(".plane .pulse, .plane animateMotion").count()
+                assert page.locator(".plane .wire.live").count() == 1
+                assert page.locator(".plane .wire.queued").count() == 1
+                assert "В очереди (1)" in page.text_content(".plane")
+                assert "go_test" in page.text_content(".plane")
+                page.click('[data-action=room-metrics]')
+                assert "180 (90%)" in page.inner_text('.role-metrics')
+                page.click('[data-action=room-metrics]')
                 for mode in ("workspace-auto", "supervised", "full-auto"):
                     assert page.locator(f".agent-card [data-access='{mode}']").count() > 0
                 page.click("[data-action=goal]")
@@ -882,7 +934,7 @@ def run_demo_audit(harness_bin: Path, out_dir: Path, wait_ms: int = 500, keep_te
                 assert "ЛИСТ R-01" in stamp and "REV 2" in stamp
                 page.click("[data-action=configure]")
                 page.wait_for_selector("#configure .role")
-                assert page.input_value("#configure [data-field=persona_id]") == "pragmatic-coder"
+                assert page.input_value("#configure [data-field=persona_id]") == "coder"
                 assert page.input_value("#configure [data-field=autonomy]") == "full-auto"
                 page.click("button[data-mode=artifacts]")
                 page.wait_for_selector(".artifact-viewer-body")
@@ -899,16 +951,20 @@ def run_demo_audit(harness_bin: Path, out_dir: Path, wait_ms: int = 500, keep_te
                 page.wait_for_selector(".stream .feed-pane")
                 page.click("button[data-mode=graph]")
                 page.click("[data-action=theme]")
+                page.click("[data-action=room-metrics]")
                 screens.append(capture_state(page, sink, out_dir, "07-dark-graph.png",
                                              "Full Graph · Dark", wait_ms))
                 page.click("[data-action=theme]")
+                page.click("[data-action=room-metrics]")
                 page.click("button[data-mode=split]")
 
                 # 8. Library Screen (SVG Topology Graph & YAML Source Editor)
+                page.fill('#run-msg-input','run draft')
+                page.fill('.ask-reply-input','reply draft')
                 page.click(".top-tab[data-nav='library']")
                 page.wait_for_selector(".library-split .topology-svg-wrap svg", timeout=10000)
-                if page.locator(".nav-item[data-action='select-entity'][data-id='feature-delivery']").count() > 0:
-                    page.click(".nav-item[data-action='select-entity'][data-id='feature-delivery']")
+                if page.locator(".nav-item[data-action='select-entity'][data-id='starter-pair']").count() > 0:
+                    page.click(".nav-item[data-action='select-entity'][data-id='starter-pair']")
                 page.click("[data-action='validate-entity']")
                 page.wait_for_selector(".validation-box", timeout=10000)
                 screens.append(
@@ -923,11 +979,15 @@ def run_demo_audit(harness_bin: Path, out_dir: Path, wait_ms: int = 500, keep_te
                 )
 
                 # 9. Team Room Compact Laptop Viewport (1180x780)
+                page.click(".top-tab[data-nav='chats']")
+                assert page.input_value('#chat-input') == 'draft <tag>'
                 page.set_viewport_size({"width": 1180, "height": 780})
                 page.click(".top-tab[data-nav='runs']")
                 page.click(".entry[data-action='select-run']")
                 page.wait_for_selector(".run-cockpit .agent-card", timeout=10000)
                 page.wait_for_selector(".run-cockpit .feed-event", timeout=10000)
+                assert page.input_value('#run-msg-input') == 'run draft'
+                assert page.input_value('.ask-reply-input') == 'reply draft'
                 screens.append(
                     capture_state(
                         page,

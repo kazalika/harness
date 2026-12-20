@@ -1,3 +1,4 @@
+import {hasDraft} from './drafts.js';
 import { state, statusLabel, api } from '../api.js';
 import { escapeHTML as esc } from '../markdown.js';
 import { icon } from '../icons.js';
@@ -51,7 +52,7 @@ export function sessions(header, list) {
         <button class="entry" data-action="select-${kind}" data-id="${esc(item.id)}" title="${esc(title(item))}">
           <small>${kind==='run'?'R':'C'}-${String(i+1).padStart(2,'0')}</small>
           ${kind==='run'?indicator(item.status):item.id===state.activeChatId && state.chatGenerating?indicator('running'):''}
-          <span class="nav-item-title">${esc(title(item))}</span>
+          <span class="nav-item-title"><span class="draft-mark" title="Есть черновик" ${hasDraft(kind,item.id)?"":"hidden"}>✎ </span>${esc(title(item))}</span>
         </button>
         <div class="session-meta">
           <small title="${turns} ходов">${turns}<span aria-hidden="true">⇄</span></small>

@@ -1,6 +1,6 @@
-id: compact-pair
-name: "Компактная инженерная двойка"
-description: "Быстрая и бережная к подписочной квоте пара из прагматичного разработчика и строгого ревьюера для небольших фич, багфиксов и точечного рефакторинга."
+id: starter-pair
+name: "Стартовая пара"
+description: "Разработка и проверка изменений."
 
 entry: coder
 
@@ -26,7 +26,7 @@ defaults:
 
 members:
   - id: coder
-    persona: pragmatic-coder
+    persona: coder
     tier: coder
     session_scope: persistent
     workspace_mode: shared
@@ -35,7 +35,7 @@ members:
     skills: []
 
   - id: reviewer
-    persona: critic-architecture
+    persona: reviewer
     tier: reasoning
     session_scope: persistent
     workspace_mode: shared

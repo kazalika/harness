@@ -22,8 +22,19 @@ secret='sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9_]{20,}|github_pat_[a-z0-9_]{20,}|AI
 assignment="(token|password|secret|api[_-]?key)[\"']?[[:space:]]*[:=][[:space:]]*[\"']?[a-z0-9_+/-]{20,}"
 email='[a-z0-9._%+-]+@[a-z0-9.-]+[.][a-z]{2,}'
 cr=$(printf '\r')
+# Include ignored files too, since go:embed reads the working tree.
+find templates ! -type d -print > "$tmp/templates"
+while IFS= read -r file; do
+    case "$file" in
+        templates/embed.go|templates/embed_test.go|templates/dot.gitattributes|templates/dot.gitignore|templates/harness.yaml|templates/local.env.example|templates/personas/curator.md|templates/personas/coder.md|templates/personas/reviewer.md|templates/skills/harness-meta/SKILL.md|templates/teams/starter-pair.yaml) ;;
+        *) echo "Unexpected public template: $file" >&2; exit 1 ;;
+    esac
+done < "$tmp/templates"
+
+git -c core.quotePath=false ls-files --deleted > "$tmp/deleted"
 git -c core.quotePath=false ls-files --cached --others --exclude-standard > "$tmp/files"
 while IFS= read -r file; do
+    if grep -Fxq -e "$file" "$tmp/deleted"; then continue; fi
     case "${file##*/}" in
         .env*|local.env|local.yaml|session.token|*.pem|*.key|*.p12|*.pfx|id_rsa|id_ed25519)
             echo "Forbidden release file: $file" >&2

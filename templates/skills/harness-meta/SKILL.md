@@ -56,9 +56,9 @@ required_env: []
 | **`fast`** | Быстрая первичная сортировка, простые проверки, экономный режим | `Gemini 4 Hydrogen` (`low`) или `codex / gpt-6.2-sol` (`low`) | Минимальный |
 
 **Справочно по реальным моделям бэкендов `agy` и `codex`:**
-* Доступные семейства `agy`: `"Gemini 4 Carbon"`, `"Gemini 4 Neon"`, `"Gemini 4 Hydrogen"`, `"Orchestrator (Neon)"`, `"Orchestrator (Carbon)"`, `"Claude Opus 5.5"`, `"Claude Sonnet 5.5"`.
+* Доступные семейства `agy`: `"Gemini 4 Carbon"`, `"Gemini 4 Neon"`, `"Gemini 4 Hydrogen"`.
 * Доступные модели `codex`: `"gpt-6.3-astra"`, `"gpt-6.2-sol"`, `"gpt-6.2-astra"`, `"gpt-6.1-terra"`, `"gpt-6.1-sol"`, `"gpt-6-astra"`, `"gpt-6-sol"`, `"gpt-6-luna"`.
-* Допустимые уровни `effort`: `"low"`, `"medium"`, `"high"`, `"xhigh"` (учти: в `agy` модели `Gemini 4 Carbon` и `Claude *` поддерживают максимум `"high"`, а `Neon`, `Hydrogen` и все модели `codex` — вплоть до `"xhigh"`).
+* Допустимые уровни `effort`: `"low"`, `"medium"`, `"high"`, `"xhigh"` (учти: в `agy` модели `Gemini 4 Carbon` поддерживает максимум `"high"`, а `Neon`, `Hydrogen` и все модели `codex` — вплоть до `"xhigh"`).
 
 ---
 
@@ -164,7 +164,7 @@ defaults:
 
 members:
   - id: lead
-    persona: product-lead
+    persona: curator
     tier: reasoning
     session_scope: persistent     # persistent | per_cycle | reset_every_n_turns
     workspace_mode: shared        # shared | worktree
@@ -173,17 +173,17 @@ members:
     skills: []
 
   - id: coder
-    persona: pragmatic-coder
+    persona: coder
     tier: coder
     autonomy: full-access         # Опциональное переопределение прав конкретной роли (full-access | workspace-auto | supervised)
     session_scope: persistent
     workspace_mode: shared
     workspace_access: readwrite
     can_complete: false
-    skills: [git-worktree]
+    skills: []
 
   - id: reviewer
-    persona: critic-architecture
+    persona: reviewer
     tier: frontier
     session_scope: persistent
     workspace_mode: shared

@@ -157,11 +157,11 @@ func TestCLIChatRunRunsAndBenchZeroTokens(t *testing.T) {
 		t.Fatalf("unexpected chat output:\n%s", chatOut.String())
 	}
 
-	// 2. `harness run --team compact-pair --autonomy full-access --goal ... --json`
+	// 2. `harness run --team starter-pair --autonomy full-access --goal ... --json`
 	var runOut, runErr bytes.Buffer
 	if code := runCLI(context.Background(), []string{
 		"--home", home, "run",
-		"--team", "compact-pair",
+		"--team", "starter-pair",
 		"--autonomy", "full-access",
 		"--goal", "Verify CLI team execution",
 		"-C", workDir,
@@ -198,12 +198,21 @@ func TestCLIChatRunRunsAndBenchZeroTokens(t *testing.T) {
 		t.Fatalf("expected summary.md artifact path in runs show output:\n%s", showOut.String())
 	}
 
-	// 4. `harness bench --teams compact-pair,universal-council --goal ... --json`
+	// Compare the starter pair with a test-only second team.
+	pair, err := os.ReadFile(filepath.Join(home, "teams", "starter-pair.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := strings.Replace(string(pair), "id: starter-pair", "id: test-pair", 1)
+	second = strings.Replace(second, "max_total_turns: 12", "max_total_turns: 6", 1)
+	if err := os.WriteFile(filepath.Join(home, "teams", "test-pair.yaml"), []byte(second), 0644); err != nil {
+		t.Fatal(err)
+	}
 	var benchOut, benchErr bytes.Buffer
 	if code := runCLI(context.Background(), []string{
 		"--home", home, "bench",
-		"--teams", "compact-pair,universal-council",
-		"--goal", "Compare two team topologies",
+		"--teams", "starter-pair,test-pair",
+		"--goal", "Benchmark the starter pair",
 		"-C", workDir,
 		"--json",
 	}, strings.NewReader(""), &benchOut, &benchErr, mocks); code != 0 {
@@ -223,7 +232,7 @@ func TestCLIChatRunRunsAndBenchZeroTokens(t *testing.T) {
 		t.Fatal(err)
 	}
 	pausedRec, err := st.CreateRun(store.RunRecord{
-		TeamID:        "compact-pair",
+		TeamID:        "starter-pair",
 		EntryAgentID:  "coder",
 		Goal:          "Paused run for CLI autonomy subcommand",
 		Cwd:           workDir,
@@ -325,7 +334,7 @@ func TestCLIRunsSendAskAndContinueMultiRound(t *testing.T) {
 	var runOut, runErr bytes.Buffer
 	if code := runCLI(context.Background(), []string{
 		"--home", home, "run",
-		"--team", "compact-pair",
+		"--team", "starter-pair",
 		"--goal", "CLI Task 1",
 		"-C", workDir,
 		"--max-turns", "4",
@@ -372,5 +381,41 @@ func TestCLIRunsSendAskAndContinueMultiRound(t *testing.T) {
 	}
 	if !strings.Contains(sendOut.String(), "CLI Task 2 completed.") || !strings.Contains(sendOut.String(), "turns=7") {
 		t.Fatalf("expected Task 2 report and turns=7 in CLI output, got:\n%s", sendOut.String())
+	}
+}
+
+func TestCLIPack(t *testing.T) {
+	home := t.TempDir()
+	if _, err := templates.BootstrapHome(home, false); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "pack.tar.gz")
+	for _, tc := range []struct {
+		args []string
+		code int
+	}{
+		{[]string{"export", "-o", file}, 0},
+		{[]string{"import", file, "--sha256", "bad"}, 1},
+		{[]string{"import", file, "--force"}, 0},
+		{[]string{"push", "owner/repo"}, 1},
+		{[]string{"pull", "--repo", "--tag", "bad"}, 1},
+		{[]string{"export", "--force"}, 2},
+	} {
+		var out bytes.Buffer
+		if code := runCLI(context.Background(), append([]string{"--home", home, "pack"}, tc.args...), strings.NewReader(""), &out, &out, nil); code != tc.code {
+			t.Fatalf("%v: code %d: %s", tc.args, code, out.String())
+		}
+	}
+}
+
+func TestCLIPackHelp(t *testing.T) {
+	for _, op := range []string{"export", "import", "pull", "push"} {
+		for _, arg := range []string{"-h", "--help"} {
+			var out bytes.Buffer
+			code := runCLI(context.Background(), []string{"--home", t.TempDir(), "pack", op, arg}, strings.NewReader(""), &out, &out, nil)
+			if code != 0 || !strings.Contains(out.String(), "harness pack "+op+" ") {
+				t.Errorf("%s %s: code %d: %s", op, arg, code, out.String())
+			}
+		}
 	}
 }

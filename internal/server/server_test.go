@@ -383,7 +383,7 @@ func TestSystemCatalogAndQuotaCache(t *testing.T) {
 func TestChatAsyncSSEResumePermissionsPromoteAndTeamRunMCP(t *testing.T) {
 	// Script:
 	// - Chat ("chat"): requests interactive permission on turn 1, then replies with architectural notes.
-	// - Team Run ("compact-pair": entry="coder" [can_complete=true], peer="reviewer"):
+	// - Team Run ("starter-pair": entry="coder" [can_complete=true], peer="reviewer"):
 	//   * coder turn 1: reads promoted "chat-context.md" via /mcp board_read_artifact, writes "result.md" via board_write_artifact, sends review request to "reviewer" via team_send.
 	//   * reviewer turn 1: reads "result.md" and replies to "coder" via team_send.
 	//   * coder turn 2: calls team_complete_run with recommended_artifacts=["result.md", "chat-context.md"].
@@ -578,10 +578,10 @@ func TestChatAsyncSSEResumePermissionsPromoteAndTeamRunMCP(t *testing.T) {
 		t.Fatalf("unexpected switched chat: %+v", switched)
 	}
 
-	// 6. Promote Chat to Team Run ("compact-pair")!
+	// 6. Promote Chat to Team Run ("starter-pair")!
 	var promotedRun store.RunRecord
 	if code := doAPI(http.MethodPost, "/api/chats/"+chat.ID+"/promote", map[string]any{
-		"team_id":    "compact-pair",
+		"team_id":    "starter-pair",
 		"profile_set": "agy-default",
 	}, &promotedRun); code != http.StatusCreated {
 		t.Fatalf("POST /api/chats/{id}/promote expected 201, got %d", code)
@@ -761,7 +761,7 @@ func TestRunInteractiveAskUserPermissionsPauseResumeAndStop(t *testing.T) {
 	unattended := false
 	var run store.RunRecord
 	if code := doAPI(http.MethodPost, "/api/runs", map[string]any{
-		"team_id":    "compact-pair",
+		"team_id":    "starter-pair",
 		"goal":       "Interactive run control test",
 		"autonomy":   "supervised",
 		"unattended": unattended,
@@ -956,7 +956,7 @@ func TestSystemAutonomyEndpointAndLiveFullAccessOnChatAndRun(t *testing.T) {
 	unattended := false
 	var run store.RunRecord
 	if code := doAPI(http.MethodPost, "/api/runs", map[string]any{
-		"team_id":    "compact-pair",
+		"team_id":    "starter-pair",
 		"goal":       "Test live POST /api/runs/{id}/autonomy",
 		"autonomy":   "supervised",
 		"unattended": unattended,
@@ -1092,7 +1092,7 @@ func TestHTTPContinuousTeamRunAutonomyOnCompletedQAAnswersAndSecondTask(t *testi
 	// 1. Start Run with tight max_total_turns=4 (Task 1 uses 3 turns) in supervised mode.
 	var started store.RunRecord
 	if code := doAPI(http.MethodPost, "/api/runs", map[string]any{
-		"team_id":         "compact-pair",
+		"team_id":         "starter-pair",
 		"goal":            "Task 1: Deliver API v1",
 		"autonomy":        "supervised",
 		"max_total_turns": 4,
@@ -1260,7 +1260,7 @@ func TestHTTPMemberOverridesOnStartPromoteAndLiveUpdateRunMember(t *testing.T) {
 
 	// 1. Validation rejections on POST /api/runs with invalid member_overrides -> 400 Bad Request
 	if code := doAPI(http.MethodPost, "/api/runs", map[string]any{
-		"team_id": "compact-pair",
+		"team_id": "starter-pair",
 		"goal":    "Invalid member override",
 		"member_overrides": map[string]any{
 			"unknown_role": map[string]any{"model": "gpt-6.3-astra"},
@@ -1269,7 +1269,7 @@ func TestHTTPMemberOverridesOnStartPromoteAndLiveUpdateRunMember(t *testing.T) {
 		t.Fatalf("expected 400 for unknown role in member_overrides, got %d", code)
 	}
 	if code := doAPI(http.MethodPost, "/api/runs", map[string]any{
-		"team_id": "compact-pair",
+		"team_id": "starter-pair",
 		"goal":    "Invalid persona override",
 		"member_overrides": map[string]any{
 			"coder": map[string]any{"persona_id": "missing-persona"},
@@ -1278,9 +1278,9 @@ func TestHTTPMemberOverridesOnStartPromoteAndLiveUpdateRunMember(t *testing.T) {
 		t.Fatalf("expected 400 for unknown persona in member_overrides, got %d", code)
 	}
 
-	// 2. Script hybrid run on compact-pair:
+	// 2. Script hybrid run on starter-pair:
 	// - coder starts on codex / gpt-6.3-astra / supervised (blocks on permission until POST /api/runs/{id}/members/coder switches model + full-access!)
-	// - reviewer starts on agy / Gemini 4 Carbon / perf-coder persona
+	// - reviewer starts on agy / Gemini 4 Carbon / curator persona
 	coderBlocked := make(chan struct{}, 1)
 	var coderCodexModels []string
 	var reviewerAgyPersonaOK bool
@@ -1319,7 +1319,7 @@ func TestHTTPMemberOverridesOnStartPromoteAndLiveUpdateRunMember(t *testing.T) {
 	})
 
 	env.agyMock.SetAgentScript("reviewer", func(ctx context.Context, in adapter.MockTurnInput) (adapter.MockTurnOutput, error) {
-		if strings.Contains(in.Config.SystemPromptAppend, "perf-coder") && in.Model == "Gemini 4 Carbon" {
+		if strings.Contains(in.Config.SystemPromptAppend, "curator") && in.Model == "Gemini 4 Carbon" {
 			reviewerAgyPersonaOK = true
 		}
 		_, _, _ = in.CallMCP(ctx, "team_send", map[string]any{
@@ -1330,7 +1330,7 @@ func TestHTTPMemberOverridesOnStartPromoteAndLiveUpdateRunMember(t *testing.T) {
 	})
 
 	env.agyMock.SetAgentScript("coder", func(ctx context.Context, in adapter.MockTurnInput) (adapter.MockTurnOutput, error) {
-		if in.Model == "Gemini 4 Carbon" && strings.Contains(in.Config.SystemPromptAppend, "frontend-craftsman") &&
+		if in.Model == "Gemini 4 Carbon" && strings.Contains(in.Config.SystemPromptAppend, "reviewer") &&
 			strings.Contains(in.Prompt, "Portable Context Hydration") {
 			coderAgyHydratedOK = true
 		}
@@ -1343,7 +1343,7 @@ func TestHTTPMemberOverridesOnStartPromoteAndLiveUpdateRunMember(t *testing.T) {
 
 	var run store.RunRecord
 	if code := doAPI(http.MethodPost, "/api/runs", map[string]any{
-		"team_id": "compact-pair",
+		"team_id": "starter-pair",
 		"goal":    "Verify HTTP member_overrides and POST /api/runs/{id}/members/{agentID}",
 		"member_overrides": map[string]any{
 			"coder": map[string]any{
@@ -1351,10 +1351,10 @@ func TestHTTPMemberOverridesOnStartPromoteAndLiveUpdateRunMember(t *testing.T) {
 				"model":    "gpt-6.3-astra",
 				"effort":   "medium",
 				"autonomy": "supervised",
-				"skills":   []string{"monochrome-ui-craft"},
+				"skills":   []string{"harness-meta"},
 			},
 			"reviewer": map[string]any{
-				"persona_id": "perf-coder",
+				"persona_id": "curator",
 				"backend":    "agy",
 				"model":      "Gemini 4 Carbon",
 				"effort":     "high",
@@ -1364,7 +1364,7 @@ func TestHTTPMemberOverridesOnStartPromoteAndLiveUpdateRunMember(t *testing.T) {
 	}, &run); code != http.StatusCreated {
 		t.Fatalf("POST /api/runs with member_overrides expected 201, got %d", code)
 	}
-	if run.Agents["coder"].Backend != "codex" || run.Agents["reviewer"].PersonaID != "perf-coder" {
+	if run.Agents["coder"].Backend != "codex" || run.Agents["reviewer"].PersonaID != "curator" {
 		t.Fatalf("unexpected initial run agent snapshots: %+v", run.Agents)
 	}
 
@@ -1404,13 +1404,13 @@ func TestHTTPMemberOverridesOnStartPromoteAndLiveUpdateRunMember(t *testing.T) {
 		t.Fatalf("expected live SetModel on codex coder (gpt-6.3-astra -> gpt-6.2-sol), got %v", coderCodexModels)
 	}
 	if !reviewerAgyPersonaOK {
-		t.Fatalf("expected reviewer to run with overridden perf-coder persona and Gemini 4 Carbon")
+		t.Fatalf("expected reviewer to run with overridden curator persona and Gemini 4 Carbon")
 	}
 
-	// 3. Switch coder from codex -> agy + frontend-craftsman persona on the COMPLETED run, then send follow-up task!
+	// 3. Switch coder from codex -> agy + reviewer persona on the COMPLETED run, then send follow-up task!
 	var postCompletePatched store.RunRecord
 	if code := doAPI(http.MethodPost, fmt.Sprintf("/api/runs/%s/members/coder", run.ID), map[string]any{
-		"persona_id": "frontend-craftsman",
+		"persona_id": "reviewer",
 		"backend":    "agy",
 		"model":      "Gemini 4 Carbon",
 		"effort":     "high",
@@ -1429,7 +1429,7 @@ func TestHTTPMemberOverridesOnStartPromoteAndLiveUpdateRunMember(t *testing.T) {
 	}
 	r2, err := env.eng.WaitForRun(context.Background(), run.ID)
 	if err != nil || r2.Status != store.RunStatusCompleted || !coderAgyHydratedOK {
-		t.Fatalf("expected follow-up completion on agy with frontend-craftsman + ContextHydrator: r2=%+v hydratedOK=%v err=%v", r2, coderAgyHydratedOK, err)
+		t.Fatalf("expected follow-up completion on agy with reviewer + ContextHydrator: r2=%+v hydratedOK=%v err=%v", r2, coderAgyHydratedOK, err)
 	}
 
 	// 4. Also verify POST /api/chats/{id}/promote accepts member_overrides!
@@ -1439,11 +1439,11 @@ func TestHTTPMemberOverridesOnStartPromoteAndLiveUpdateRunMember(t *testing.T) {
 	}
 	var promoted store.RunRecord
 	if code := doAPI(http.MethodPost, fmt.Sprintf("/api/chats/%s/promote", chat.ID), map[string]any{
-		"team_id": "compact-pair",
+		"team_id": "starter-pair",
 		"goal":    "Promoted run with member_overrides",
 		"member_overrides": map[string]any{
 			"coder": map[string]any{
-				"persona_id": "frontend-craftsman",
+				"persona_id": "reviewer",
 				"backend":    "agy",
 				"model":      "Gemini 4 Carbon",
 				"autonomy":   "full-access",
@@ -1452,7 +1452,7 @@ func TestHTTPMemberOverridesOnStartPromoteAndLiveUpdateRunMember(t *testing.T) {
 	}, &promoted); code != http.StatusCreated {
 		t.Fatalf("POST /api/chats/{id}/promote with member_overrides expected 201, got %d", code)
 	}
-	if promoted.MemberOverrides["coder"].PersonaID != "frontend-craftsman" || promoted.Agents["coder"].Model != "Gemini 4 Carbon" {
+	if promoted.MemberOverrides["coder"].PersonaID != "reviewer" || promoted.Agents["coder"].Model != "Gemini 4 Carbon" {
 		t.Fatalf("expected member_overrides applied to promoted run, got overrides=%+v agent=%+v", promoted.MemberOverrides, promoted.Agents["coder"])
 	}
 	_, _ = env.eng.WaitForRun(context.Background(), promoted.ID)

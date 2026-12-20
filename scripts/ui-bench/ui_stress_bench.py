@@ -129,7 +129,7 @@ def seed_stress_state(tmp_home: Path) -> None:
                         "scope": "chat",
                         "target_id": cid,
                         "type": "thought_delta",
-                        "payload": {"text": "Подходит команда feature-delivery — запускаю в фоне и завершаю ход без поллинга."},
+                        "payload": {"text": "Подходит команда starter-pair — запускаю в фоне и завершаю ход без поллинга."},
                     },
                     {
                         "seq": 3,
@@ -141,7 +141,7 @@ def seed_stress_state(tmp_home: Path) -> None:
                             "tool_call_id": "tc_01",
                             "tool_name": "harness__run_start",
                             "tool_status": "completed",
-                            "tool_args": {"team_id": "feature-delivery", "cwd": "~/projects/harness"},
+                            "tool_args": {"team_id": "starter-pair", "cwd": "~/projects/harness"},
                         },
                     },
                     {
@@ -153,7 +153,7 @@ def seed_stress_state(tmp_home: Path) -> None:
                         "agent_id": "assistant",
                         "payload": {
                             "run_id": PRIMARY_RUN_ID,
-                            "team_id": "feature-delivery",
+                            "team_id": "starter-pair",
                             "team_name": "Инженерная поставка фичи",
                             "goal": MULTI_LINE_GOAL,
                             "cwd": "~/projects/harness",
@@ -182,7 +182,7 @@ def seed_stress_state(tmp_home: Path) -> None:
                         "agent_id": "system",
                         "payload": {
                             "run_id": PRIMARY_RUN_ID,
-                            "team_id": "feature-delivery",
+                            "team_id": "starter-pair",
                             "team_name": "Инженерная поставка фичи",
                             "event": "agent_asked_user",
                             "status": "waiting_user",
@@ -199,7 +199,7 @@ def seed_stress_state(tmp_home: Path) -> None:
                         "agent_id": "system",
                         "payload": {
                             "run_id": PRIMARY_RUN_ID,
-                            "team_id": "feature-delivery",
+                            "team_id": "starter-pair",
                             "team_name": "Инженерная поставка фичи",
                             "event": "run_completed",
                             "status": "completed",
@@ -214,15 +214,15 @@ def seed_stress_state(tmp_home: Path) -> None:
 
     # 2. Seed 24 Team Runs (1 primary running, 2 waiting_user, 2 paused, 1 failed, 18 completed)
     extra_runs = [
-        ("waiting_user", "compact-pair", "Аудит безопасности loopback cookie", "Проверить Sec-Fetch-Site и CSRF на соседних портах"),
-        ("waiting_user", "feature-delivery", "Миграция схемы индексов SQLite -> JSONL", "Согласовать формат снапшотов с пользователем"),
-        ("paused", "overnight-autoresearch", "Ночной поиск аллокаций в JSONL парсере", "Снизить число аллокаций на горячем пути чтения логов"),
-        ("paused", "compact-pair", "Оптимизация рендера больших Markdown таблиц", "Проверить экранирование HTML и скорость парсинга"),
-        ("failed", "compact-pair", "Эксперимент с внешним WebSocket прокси", "Тестовый прогон отменён по таймауту сети"),
+        ("waiting_user", "starter-pair", "Аудит безопасности loopback cookie", "Проверить Sec-Fetch-Site и CSRF на соседних портах"),
+        ("waiting_user", "starter-pair", "Миграция схемы индексов SQLite -> JSONL", "Согласовать формат снапшотов с пользователем"),
+        ("paused", "starter-pair", "Ночной поиск аллокаций в JSONL парсере", "Снизить число аллокаций на горячем пути чтения логов"),
+        ("paused", "starter-pair", "Оптимизация рендера больших Markdown таблиц", "Проверить экранирование HTML и скорость парсинга"),
+        ("failed", "starter-pair", "Эксперимент с внешним WebSocket прокси", "Тестовый прогон отменён по таймауту сети"),
     ] + [
         (
             "completed",
-            "feature-delivery" if i % 2 == 0 else "compact-pair",
+            "starter-pair",
             f"Спринт #{20 - i}: поставка модуля #{20 - i}",
             f"Реализована и покрыта тестами подсистема #{20 - i} (0 регрессий).",
         )
@@ -279,7 +279,7 @@ def seed_stress_state(tmp_home: Path) -> None:
         p_dir / "run.json",
         {
             "id": PRIMARY_RUN_ID,
-            "team_id": "feature-delivery",
+            "team_id": "starter-pair",
             "team_name": "Инженерная поставка фичи",
             "entry_agent_id": "lead",
             "goal": MULTI_LINE_GOAL,
@@ -299,7 +299,7 @@ def seed_stress_state(tmp_home: Path) -> None:
             "agents": {
                 "lead": {
                     "agent_id": "lead",
-                    "persona_id": "product-lead",
+                    "persona_id": "curator",
                     "backend": "agy",
                     "model": "Gemini 4 Neon",
                     "effort": "high",
@@ -312,7 +312,7 @@ def seed_stress_state(tmp_home: Path) -> None:
                 },
                 "architect": {
                     "agent_id": "architect",
-                    "persona_id": "system-architect",
+                    "persona_id": "reviewer",
                     "backend": "agy",
                     "model": "Gemini 4 Carbon",
                     "effort": "high",
@@ -325,7 +325,7 @@ def seed_stress_state(tmp_home: Path) -> None:
                 },
                 "coder": {
                     "agent_id": "coder",
-                    "persona_id": "pragmatic-coder",
+                    "persona_id": "coder",
                     "backend": "codex",
                     "model": "gpt-6.3-astra",
                     "effort": "high",
@@ -339,7 +339,7 @@ def seed_stress_state(tmp_home: Path) -> None:
                 },
                 "reviewer_arch": {
                     "agent_id": "reviewer_arch",
-                    "persona_id": "critic-architecture",
+                    "persona_id": "reviewer",
                     "backend": "agy",
                     "model": "Gemini 4 Carbon",
                     "effort": "high",
@@ -352,7 +352,7 @@ def seed_stress_state(tmp_home: Path) -> None:
                 },
                 "reviewer_sec": {
                     "agent_id": "reviewer_sec",
-                    "persona_id": "critic-security",
+                    "persona_id": "reviewer",
                     "backend": "agy",
                     "model": "Gemini 4 Carbon",
                     "effort": "high",
@@ -549,7 +549,7 @@ def seed_stress_state(tmp_home: Path) -> None:
                 "id": rid,
                 "team_id": team_id,
                 "team_name": team_name,
-                "entry_agent_id": "lead" if team_id == "feature-delivery" else "coder",
+                "entry_agent_id": "coder",
                 "goal": goal,
                 "cwd": "~/projects/harness",
                 "unattended": False,

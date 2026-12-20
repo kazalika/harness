@@ -54,13 +54,13 @@ type queuedMessage struct {
 }
 
 type turnSlot struct {
-	mu         sync.Mutex
-	sem        chan struct{}
-	locker     *WorkspaceLocker
-	cwd        string
-	readonly   bool
-	heldSem    bool
-	unlockCwd  func()
+	mu        sync.Mutex
+	sem       chan struct{}
+	locker    *WorkspaceLocker
+	cwd       string
+	readonly  bool
+	heldSem   bool
+	unlockCwd func()
 }
 
 func newTurnSlot(sem chan struct{}, locker *WorkspaceLocker, cwd string, readonly bool) *turnSlot {
@@ -143,32 +143,33 @@ type pendingRunCompletion struct {
 }
 
 type agentRuntime struct {
-	id                 string
-	member             config.TeamMember
-	resolved           *config.ResolvedMember
-	autonomy           adapter.AutonomyMode
-	effectiveCwd       string
-	worktreeBranch     string
-	stagedSkills       []StagedSkill
-	readOnlySkillDirs  []string
-	mcpToken           string
-	allowWorktree      bool
-	hasHarnessMeta     bool
-	status             string
-	currentTool        string
-	providerSessionID  string
-	lastBackend        string
-	turnsCompleted     int
-	turnsInScope       int
-	toolCalls          int
-	lastOutput         string
-	session            adapter.AgentSession
-	inTurn             bool
-	lastIdleAt         time.Time
-	currentSlot        *turnSlot
-	currentObs         *activeTurnObservation
-	pendingQuestionCh  chan string
-	pendingPermReqID   string
+	id                string
+	member            config.TeamMember
+	resolved          *config.ResolvedMember
+	autonomy          adapter.AutonomyMode
+	effectiveCwd      string
+	worktreeBranch    string
+	stagedSkills      []StagedSkill
+	readOnlySkillDirs []string
+	mcpToken          string
+	allowWorktree     bool
+	hasHarnessMeta    bool
+	status            string
+	currentTool       string
+	providerSessionID string
+	lastBackend       string
+	usage             store.AgentUsage
+	turnsCompleted    int
+	turnsInScope      int
+	toolCalls         int
+	lastOutput        string
+	session           adapter.AgentSession
+	inTurn            bool
+	lastIdleAt        time.Time
+	currentSlot       *turnSlot
+	currentObs        *activeTurnObservation
+	pendingQuestionCh chan string
+	pendingPermReqID  string
 }
 
 type runRuntime struct {
@@ -735,6 +736,7 @@ func (e *Engine) buildRunRuntime(
 		if hasSnap {
 			ag.providerSessionID = prevSnap.ProviderSessionID
 			ag.lastBackend = prevSnap.LastProviderBackend
+			ag.usage = prevSnap.AgentUsage
 			ag.turnsCompleted = prevSnap.TurnsCompleted
 			ag.turnsInScope = prevSnap.TurnsInCurrentScope
 			ag.toolCalls = prevSnap.ToolCalls
@@ -1245,6 +1247,7 @@ func (rt *runRuntime) executeAgentTurn(runCtx context.Context, ag *agentRuntime,
 		ag.lastBackend = ag.resolved.Backend
 	}
 	if turnErr == nil {
+		ag.addUsage(res)
 		ag.turnsCompleted++
 		ag.turnsInScope++
 		rt.totalTurns++
@@ -1253,6 +1256,7 @@ func (rt *runRuntime) executeAgentTurn(runCtx context.Context, ag *agentRuntime,
 			ag.lastOutput = res.Text
 		}
 	}
+	usage := ag.usage
 	totTurns := rt.totalTurns
 	totTools := rt.totalToolCalls
 	wallMs := rt.currentWallTimeMsLocked()
@@ -1275,7 +1279,11 @@ func (rt *runRuntime) executeAgentTurn(runCtx context.Context, ag *agentRuntime,
 		r.Metrics.TotalTurns = totTurns
 		r.Metrics.TotalToolCalls = totTools
 		r.Metrics.WallTimeMs = wallMs
-		if res.Usage != nil {
+		snap := r.Agents[ag.id]
+		snap.AgentUsage = usage
+		r.Agents[ag.id] = snap
+		if turnErr == nil && res.Usage != nil {
+			r.Metrics.CachedReadTokens += res.Usage.CachedReadTokens
 			r.Metrics.InputTokens += res.Usage.InputTokens
 			r.Metrics.OutputTokens += res.Usage.OutputTokens
 			r.Metrics.ThoughtTokens += res.Usage.ThoughtTokens
@@ -1998,8 +2006,20 @@ func (rt *runRuntime) triggerWrapUp(reason string) {
 	_ = rt.enqueueMessage("system", rt.entryID, "high", wrapMsg, nil, true)
 }
 
+func (ag *agentRuntime) addUsage(res adapter.TurnResult) {
+	ag.usage.DurationMs += res.DurationMs
+	if u := res.Usage; u != nil {
+		ag.usage.InputTokens += u.InputTokens
+		ag.usage.CachedReadTokens += u.CachedReadTokens
+		ag.usage.OutputTokens += u.OutputTokens
+		ag.usage.ThoughtTokens += u.ThoughtTokens
+		ag.usage.TotalTokens += u.TotalTokens
+	}
+}
+
 func (rt *runRuntime) snapshotAgentLocked(ag *agentRuntime) store.AgentStateSnapshot {
 	snap := store.AgentStateSnapshot{
+		AgentUsage:          ag.usage,
 		AgentID:             ag.id,
 		PersonaID:           ag.member.Persona,
 		Backend:             ag.resolved.Backend,

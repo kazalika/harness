@@ -710,14 +710,14 @@ members:
 
 	// 2. Test Event-Sourced Crash Recovery (ReconcileInterruptedRuns + ResumeRun)!
 	crashedRun, err := st.CreateRun(store.RunRecord{
-		TeamID:       "team-b",
-		EntryAgentID: "lead",
-		Goal:         "Recover after power loss",
-		Cwd:          t.TempDir(),
-		Unattended:   true,
-		Autonomy:     "workspace-auto",
+		TeamID:        "team-b",
+		EntryAgentID:  "lead",
+		Goal:          "Recover after power loss",
+		Cwd:           t.TempDir(),
+		Unattended:    true,
+		Autonomy:      "workspace-auto",
 		StopCondition: "on_complete",
-		Status:       store.RunStatusRunning,
+		Status:        store.RunStatusRunning,
 		Agents: map[string]store.AgentStateSnapshot{
 			"lead": {
 				AgentID:             "lead",
@@ -1035,9 +1035,10 @@ func runFakeEngineAgyACP() {
 								"result": map[string]any{
 									"stopReason": "end_turn",
 									"usage": map[string]int64{
-										"inputTokens":  500,
-										"outputTokens": 277,
-										"totalTokens":  777,
+										"inputTokens":      500,
+										"cachedReadTokens": 450,
+										"outputTokens":     277,
+										"totalTokens":      777,
 									},
 								},
 							})
@@ -1117,6 +1118,10 @@ members:
 	}
 	if fr1.Metrics.TotalTurns != 1 || fr1.Metrics.TotalTokens != 777 {
 		t.Fatalf("expected final turn metrics accounted (turns=1, tokens=777), got %+v", fr1.Metrics)
+	}
+	coder := fr1.Agents["coder"]
+	if coder.TotalTokens != 777 || coder.InputTokens != 500 || coder.CachedReadTokens != 450 || fr1.Metrics.CachedReadTokens != 450 {
+		t.Fatalf("final usage mismatch: role=%+v run=%+v", coder.AgentUsage, fr1.Metrics)
 	}
 	ev1, _ := st.ReadRunEvents(r1.ID, 0)
 	sawTurnCompleted := false
@@ -2579,5 +2584,28 @@ func TestCuratorInspectionAndWaitCancellation(t *testing.T) {
 	}
 	if _, err := eng.WaitChatRuns(context.Background(), "chat", nil, 1); err == nil {
 		t.Error("expected rejection of empty run_ids")
+	}
+}
+
+func TestAgentUsageAcrossSessions(t *testing.T) {
+	var snap store.AgentStateSnapshot
+	if err := json.Unmarshal([]byte(`{"agent_id":"worker","turns_completed":1}`), &snap); err != nil {
+		t.Fatal(err)
+	}
+	result := adapter.TurnResult{DurationMs: 50, Usage: &adapter.TokenUsage{InputTokens: 100, CachedReadTokens: 90, OutputTokens: 20, ThoughtTokens: 2, TotalTokens: 120}}
+	for i := 0; i < 2; i++ {
+		ag := agentRuntime{usage: snap.AgentUsage}
+		ag.addUsage(result)
+		data, err := json.Marshal(store.AgentStateSnapshot{AgentUsage: ag.usage})
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap = store.AgentStateSnapshot{}
+		if err := json.Unmarshal(data, &snap); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if snap.AgentUsage != (store.AgentUsage{DurationMs: 100, InputTokens: 200, CachedReadTokens: 180, OutputTokens: 40, ThoughtTokens: 4, TotalTokens: 240}) {
+		t.Fatalf("usage: %+v", snap)
 	}
 }

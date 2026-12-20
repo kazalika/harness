@@ -234,9 +234,10 @@ function renderAgentInternalLog(run, events, agentId, resolvedPerms) {
   const blocks = [];
   let cur = null;
 
+  let seq;
   const ensureTurn = () => {
     if (!cur) {
-      cur = { thought: '', text: '', tools: [], perms: [], completed: false, error: '' };
+      cur = { turnKey: run.id+':'+agentId+':'+seq, thought: '', text: '', tools: [], perms: [], completed: false, error: '' };
       blocks.push({ kind: 'turn', data: cur });
     }
     return cur;
@@ -244,6 +245,7 @@ function renderAgentInternalLog(run, events, agentId, resolvedPerms) {
 
   for (const ev of events) {
     const p = parsePayload(ev.payload);
+    seq = ev.seq;
     if (ev.type === 'run_continued') {
       cur = null;
       blocks.push({ kind: 'continued', target: p.target_agent_id || '' });

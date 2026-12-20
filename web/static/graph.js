@@ -47,6 +47,33 @@ export function teamSheet(team, run = {}, events = [], selected, mini = false) {
   const adj = team?.adjacency || {};
   const levels = layers(ids, entry, adj);
   const tiers = getActiveProfileTiers();
+  const delivered = new Set();
+  const context = new Map();
+  const pending = new Map();
+  const messages = [];
+  const tools = new Map();
+  for (const ev of events) {
+    const id = ev.agent_id;
+    if (ev.type === 'message_queued') {
+      const p = parsePayload(ev.payload);
+      messages.push({...p, from:p.from || id});
+    } else if (ev.type === 'message_delivered') {
+      const p = parsePayload(ev.payload);
+      const ids = p.message_ids || [];
+      for (const mid of ids) delivered.add(mid);
+      context.set(p.agent_id || id, ids.at(-1));
+    } else if (['turn_completed','turn_cancelled_or_failed'].includes(ev.type)) {
+      context.delete(id);
+      tools.delete(id);
+    } else if (['tool_call','tool_call_update'].includes(ev.type)) {
+      const p = parsePayload(ev.payload);
+      if (ev.type === 'tool_call' || tools.get(id)?.tool_call_id === p.tool_call_id) tools.set(id,p);
+    }
+  }
+  for (const m of messages) {
+    if (m.message_id && !delivered.has(m.message_id)) pending.set(m.to,(pending.get(m.to)||0)+1);
+  }
+  const active = id => ['running','thinking','tool'].includes(agents[id]?.status);
   const nodes = levels.flatMap((level, stage) =>
     level.map((id, lane) => {
       const a = { ...members.get(id), ...run.member_overrides?.[id], ...agents[id] };
@@ -55,8 +82,8 @@ export function teamSheet(team, run = {}, events = [], selected, mini = false) {
       const persona = a.persona_id || a.persona;
       const tier = a.tier || state.catalog.personas.find((p) => p.id === persona)?.default_tier || 'coder';
       const model = a.model || tiers[tier]?.model || a.backend || tier;
-      const label = run.status ? statusLabel(key) : (id === entry ? 'Вход · ' : '') + (persona || tier);
-      const icon = key.startsWith('waiting')
+      let label = run.status ? statusLabel(key) : (id === entry ? 'Вход · ' : '') + (persona || tier);
+      let icon = key.startsWith('waiting')
         ? '?'
         : key === 'completed'
           ? '✓'
@@ -65,27 +92,35 @@ export function teamSheet(team, run = {}, events = [], selected, mini = false) {
             : key === 'idle'
               ? '○'
               : '●';
+      if (key.startsWith('waiting')) label = 'Ждёт ответа';
+      if (active(id)) {
+        const finished = ['completed','failed','cancelled'].includes(tools.get(id)?.tool_status);
+        const tool = !finished && a.current_tool;
+        icon = tool ? '⚙' : '●';
+        label = tool || 'Думает · ход ' + (Number(a.turns_completed || 0)+1);
+      } else if (pending.has(id) && ['idle','hibernated'].includes(key)) {
+        icon = '◷';
+        label = 'В очереди (' + pending.get(id) + ')';
+      }
       return { id, stage, lane, roleTitle: '@' + id, model, access, state: { key, icon, label } };
     }),
   );
   const stages = new Map(nodes.map((a) => [a.id, a.stage]));
   const links = new Map();
-  function add(from, to, recent) {
+  function add(from, to, message) {
     if (!stages.has(from) || !stages.has(to) || from === to) return;
     const key = JSON.stringify([from, to]);
     const edge = links.get(key) || { from, to, isCycleBackEdge: stages.get(to) <= stages.get(from) };
-    if (recent) {
+    if (message) {
       edge.count = (edge.count || 0) + 1;
-      edge.active = recent <= 3;
+      const mid = message.message_id;
+      if (mid && !delivered.has(mid)) edge.queued = (edge.queued || 0)+1;
+      if (mid && context.get(to) === mid && active(to)) edge.active = true;
     }
     links.set(key, edge);
   }
   for (const id of ids) for (const peer of adj[id] || []) add(id, peer);
-  const messages = events.filter((e) => e.type === 'message_queued' && parsePayload(e.payload).from !== 'user');
-  messages.forEach((e, i) => {
-    const p = parsePayload(e.payload);
-    add(p.from || e.agent_id, p.to, messages.length - i);
-  });
+  for (const m of messages) add(m.from,m.to,m);
   const data = {
     agents: nodes,
     edges: [...links.values()],
@@ -166,8 +201,8 @@ function blueprint(data, width, mini, selected, action, runId) {
     )
     .join('');
   const joints = new Set();
-  const pulses = [];
-  function wire(e, index) {
+
+  function wire(e) {
     const a = pos.get(e.from),
       b = pos.get(e.to);
     const start = a.x + w,
@@ -188,20 +223,17 @@ function blueprint(data, width, mini, selected, action, runId) {
     const split = counts[nodes.find((n) => n.id === e.to).stage] > 1;
     const tx =
       a.x === b.x ? start + offset : back ? (start + end) / 2 : split ? (mid + end) / 2 : (start + mid) / 2;
+    const labelX = !back && !split && sy === ey ? (start+end)/2 : tx;
     const ty = a.x === b.x ? (sy + ey) / 2 : back ? base : split ? ey : sy;
-    const live = e.active && ['running', 'wrapping_up'].includes(data.status);
+    const live = e.active && !['completed','stopped','failed','paused','paused_interrupted'].includes(data.status);
     const linked = e.from === selected || e.to === selected;
     if (!back) {
       if (edges.some((v) => v !== e && !v.isCycleBackEdge && v.from === e.from)) joints.add(mid + ',' + sy);
       if (edges.some((v) => v !== e && !v.isCycleBackEdge && v.to === e.to)) joints.add(mid + ',' + ey);
     }
-    if (live)
-      pulses.push(
-        `<circle class="pulse" r="${mini ? 2 : 3}"><animateMotion dur="2.4s" begin="-${index * 0.35}s" repeatCount="indefinite" path="${d}"/></circle>`,
-      );
     const marker = 'url(#' + prefix + 'arrow)';
-    return `<path class="wire ${linked ? 'linked' : ''} ${live ? 'live' : ''} ${back ? 'cycle' : ''}" d="${d}" marker-end="${marker}" ${e.bidirectional ? 'marker-start="' + marker + '"' : ''}/>
-      ${!mini && e.count != null ? `<text class="t-data count" x="${tx}" y="${ty - 6}" text-anchor="middle">×${e.count}</text>` : ''}
+    return `<path class="wire ${e.queued ? "queued" : e.count ? "used" : "unused"} ${linked ? 'linked' : ''} ${live ? 'live' : ''} ${back ? 'cycle' : ''}" d="${d}" marker-end="${marker}" ${e.bidirectional ? 'marker-start="' + marker + '"' : ''}/>
+      ${!mini && e.count != null ? `<text class="t-data count" x="${labelX}" y="${ty - 6}" text-anchor="middle">×${e.count}${e.queued ? ' +'+e.queued : ''}</text>` : ''}
 `;
   }
   function node(a, i) {
@@ -211,7 +243,7 @@ function blueprint(data, width, mini, selected, action, runId) {
     const title = a.roleTitle + ' · ' + a.model + ' · ' + (accessNames[a.access] || a.access);
     const chosen = a.id === selected;
     const fit = (s, n) => escapeHTML(s.length > n ? s.slice(0, n - 1) + '…' : s);
-    return `<g transform="translate(${p.x} ${p.y})" aria-pressed="${chosen}" class="node agent-card ${chosen ? 'lock' : ''} ${chosen ? 'selected' : ''} ${state.key === 'waiting_user' ? 'waiting' : ''}"
+    return `<g transform="translate(${p.x} ${p.y})" aria-pressed="${chosen}" class="node agent-card ${chosen ? 'lock' : ''} ${chosen ? 'selected' : ''} ${state.key.startsWith('waiting') ? 'waiting' : ['running','thinking','tool'].includes(state.key) ? 'working' : ''}"
       data-action="${action}" data-agent="${escapeHTML(a.id)}" data-id="${escapeHTML(mini ? runId : a.id)}" role="button" aria-label="${escapeHTML(title)}" tabindex="0">
       <title>${escapeHTML(title)}</title>
       <g class="node-k" data-access="${escapeHTML(a.access)}">
@@ -241,7 +273,7 @@ function blueprint(data, width, mini, selected, action, runId) {
     ${Array.from(joints, (pair) => {
       const [x, y] = pair.split(',');
       return `<circle class="solder" cx="${x}" cy="${y}" r="${mini ? 2.3 : 3.5}"/>`;
-    }).join('')}${pulses.join('')}${nodes.map(node).join('')}
+    }).join('')}${nodes.map(node).join('')}
     ${
       mini
         ? ''

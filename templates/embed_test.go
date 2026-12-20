@@ -30,24 +30,14 @@ func TestBootstrapHomeAndPermissions(t *testing.T) {
 		"harness.yaml",
 		"local.env.example",
 		"personas/curator.md",
-		"personas/system-architect.md",
+		"personas/coder.md",
 		"skills/harness-meta/SKILL.md",
-		"skills/run-benchmarks/scripts/compare_runs.py",
-		"teams/feature-delivery.yaml",
+		"teams/starter-pair.yaml",
 	} {
 		p := filepath.Join(home, filepath.FromSlash(mustExist))
 		if _, err := os.Stat(p); err != nil {
 			t.Fatalf("expected %s to exist: %v", mustExist, err)
 		}
-	}
-
-	// Verify 0755 on skills/*/scripts/* and 0644 on regular files
-	scriptInfo, err := os.Stat(filepath.Join(home, "skills", "run-benchmarks", "scripts", "compare_runs.py"))
-	if err != nil {
-		t.Fatalf("stat script: %v", err)
-	}
-	if got := scriptInfo.Mode().Perm(); got != 0o755 {
-		t.Fatalf("expected 0755 on skill script, got %04o", got)
 	}
 
 	yamlInfo, err := os.Stat(filepath.Join(home, "harness.yaml"))
@@ -77,7 +67,7 @@ func TestBootstrapHomeAndPermissions(t *testing.T) {
 	if err := os.WriteFile(harnessPath, append([]byte(customMarker), origHarness...), 0o644); err != nil {
 		t.Fatalf("write custom harness.yaml: %v", err)
 	}
-	deletedPersona := filepath.Join(home, "personas", "perf-coder.md")
+	deletedPersona := filepath.Join(home, "personas", "reviewer.md")
 	if err := os.Remove(deletedPersona); err != nil {
 		t.Fatalf("remove persona: %v", err)
 	}
@@ -86,8 +76,8 @@ func TestBootstrapHomeAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second BootstrapHome(false) failed: %v", err)
 	}
-	if len(rep2.Created) != 1 || rep2.Created[0] != "personas/perf-coder.md" {
-		t.Fatalf("expected only personas/perf-coder.md created, got %+v", rep2.Created)
+	if len(rep2.Created) != 1 || rep2.Created[0] != "personas/reviewer.md" {
+		t.Fatalf("expected only personas/reviewer.md created, got %+v", rep2.Created)
 	}
 	afterNoForce, err := os.ReadFile(harnessPath)
 	if err != nil {

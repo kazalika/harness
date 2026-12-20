@@ -446,7 +446,7 @@ func (e *cliEnv) cmdChat(ctx context.Context, args []string) int {
 	fs.StringVar(persona, "persona", "", "Persona ID")
 	backend := fs.String("b", "", "Backend provider (agy, codex, mock)")
 	fs.StringVar(backend, "backend", "", "Backend provider")
-	skillsCSV := fs.String("s", "", "Comma-separated skill IDs (e.g. harness-meta,git-worktree)")
+	skillsCSV := fs.String("s", "", "Comma-separated skill IDs (e.g. harness-meta)")
 	fs.StringVar(skillsCSV, "skills", "", "Comma-separated skill IDs")
 	autonomy := fs.String("a", "", "Autonomy mode (full-access | workspace-auto | supervised)")
 	fs.StringVar(autonomy, "autonomy", "", "Autonomy mode (full-access | workspace-auto | supervised)")
@@ -1411,7 +1411,7 @@ func (e *cliEnv) cmdRuns(ctx context.Context, args []string) int {
 
 func (e *cliEnv) cmdBench(ctx context.Context, args []string) int {
 	fs := newFlagSet("harness bench", e.stderr)
-	teamsCSV := fs.String("teams", "", "Comma-separated team IDs to compare (e.g. compact-pair,feature-delivery)")
+	teamsCSV := fs.String("teams", "", "Comma-separated team IDs to compare (e.g. starter-pair,my-team)")
 	goal := fs.String("goal", "", "Benchmark task / goal text")
 	goalFile := fs.String("goal-file", "", "Path to markdown/text file containing benchmark task")
 	fs.StringVar(goalFile, "task", "", "Alias for --goal-file")

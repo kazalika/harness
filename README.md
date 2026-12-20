@@ -24,7 +24,7 @@ curl -fsSL https://raw.githubusercontent.com/kazalika/harness/main/install.sh | 
 
 Установщик выбирает бинарник для твоей системы, сверяет SHA-256 с файлом `SHA256SUMS` из того же релиза и устанавливает `~/.local/bin/harness`. Если этот каталог отсутствует в `PATH`, добавь `export PATH="$HOME/.local/bin:$PATH"` в профиль оболочки. При первом запуске `harness init` создаёт библиотеку `~/.harness`, при повторном сохраняет твои правки.
 
-Путь можно изменить через `HARNESS_INSTALL_DIR`, версию закрепить через `HARNESS_VERSION=v0.2.0` (по умолчанию `latest`), инициализацию пропустить через `HARNESS_SKIP_INIT=1`. При установке через конвейер указывай переменные перед `sh`. Если бинарник недоступен, установщик попробует собрать исходники с Go 1.22+ и Git. Ошибка проверки контрольной суммы прерывает установку.
+Путь можно изменить через `HARNESS_INSTALL_DIR`, версию закрепить через `HARNESS_VERSION=v0.2.1` (по умолчанию `latest`), инициализацию пропустить через `HARNESS_SKIP_INIT=1`. При установке через конвейер указывай переменные перед `sh`. Если бинарник недоступен, установщик попробует собрать исходники с Go 1.22+ и Git. Ошибка проверки контрольной суммы прерывает установку.
 
 Для сборки из локальной копии выполни
 
@@ -45,21 +45,21 @@ harness ui
 
 В **Blueprint Master** доступны светлая и тёмная темы. На чертёжных графах связи поворачивают под 90°. Потяни за границу панели артефактов, чтобы изменить её размер. Нажми на ссылку `file://` в сообщении, чтобы открыть живой просмотр файла из рабочей папки в **Code Peek**.
 
-Для прямого запуска открой **Team Run**, выбери команду, например `compact-pair`, укажи рабочую папку, проверь права и задай цель. Следи за ходом работы в **Team Room**.
+Для прямого запуска открой **Team Run**, выбери команду, например `starter-pair`, укажи рабочую папку, проверь права и задай цель. Следи за ходом работы в **Team Room**.
 
 ### Основные команды CLI
 
 ```bash
 # Быстрый одиночный чат в терминале (в любой папке или без проекта)
 harness chat -t fast
-harness chat -p system-architect -C /path/to/project
+harness chat -p reviewer -C /path/to/project
 # Внутри чата доступны: /model <name>, /tier <tier>, /promote <team_id>, /quit
 
 # Проектирование новых личностей, скиллов и команд самим агентом:
-harness chat -p team-designer -s harness-meta
+harness chat -p curator -s harness-meta
 
 # Запуск команды с полным доступом без запросов разрешений (Full Access):
-harness run --team compact-pair --autonomy full-access -C /path/to/project \
+harness run --team starter-pair --autonomy full-access -C /path/to/project \
   --goal "Добавь валидацию входных параметров и покрой unit-тестами"
 
 # Включить Full Access для уже идущего или завершённого прогона (всей команде или конкретной роли):
@@ -71,16 +71,16 @@ harness runs send <run_id> "А теперь добавьте интеракти�
 harness runs ask <run_id> --to reviewer "Почему выбран алгоритм Ляна-Барского для клиппинга?"
 
 # Экономный профиль (использует преимущественно Gemini 4 Hydrogen для бережного расхода недельной квоты):
-harness run --team feature-delivery --profile-set agy-economy -C /path/to/project \
+harness run --team starter-pair --profile-set agy-economy -C /path/to/project \
   --goal "Спроектируй и реализуй модуль кэширования"
 
 # Ночной автономный поиск оптимизаций (autoresearch):
-harness run --team overnight-autoresearch --duration 4h --unattended -C /path/to/project \
+harness run --team starter-pair --duration 4h --unattended -C /path/to/project \
   --goal "Найди и проверь бенчмарками способы ускорить горячий путь парсера без ухудшения читаемости кода"
 
 # Управление запусками и сравнение эффективности разных команд на одной задаче:
 harness runs list
-harness bench --teams compact-pair,feature-delivery -C /path/to/project \
+harness bench --teams starter-pair -C /path/to/project \
   --goal "Оптимизируй функцию сериализации и проверь тестами"
 
 # Проверка всех конфигов ~/.harness на валидность и переносимость WSL <-> Mac:
@@ -100,25 +100,16 @@ harness validate
 
 ## 3. Синхронизация личностей, скиллов и команд между WSL и Mac
 
-Папка `~/.harness` подготовлена для синхронизации через приватный Git-репозиторий (`.gitignore` исключает локальные `state/`, `local.yaml` и секреты `local.env`, а `.gitattributes` принудительно держит `LF`-переводы строк для bash/python-скриптов скиллов):
+Публичный движок при `harness init` создаёт три роли (`curator`, `coder`, `reviewer`), системный скилл `harness-meta`, команду `starter-pair` и четыре профиля. Авторские библиотеки распространяются отдельно. Авторизуй GitHub CLI через `gh auth login` и выполни `harness pack pull <owner/repo>` для доверенного закрытого репозитория. Например, при наличии доступа к авторскому пакету
 
-```bash
-cd ~/.harness
-git init -b main
-git add harness.yaml personas skills teams .gitignore .gitattributes
-git diff --cached
-git commit -m "init personal harness library"
-# Добавь приватный GitHub/GitLab remote и делай git pull / git push между WSL и Mac
+```sh
+harness pack pull kazalika/harness-pack
+harness validate
 ```
 
-### Что уже входит в стартовую библиотеку (`~/.harness`)
-В стартовой библиотеке 16 личностей (включая Куратора `curator`), 9 скиллов и 7 команд.
+По умолчанию загружается последний релиз. Для конкретной версии добавь `--tag v0.1.0`. Команда проверяет SHA-256 из `SHA256SUMS` и валидирует объединённую библиотеку. Совпадающие файлы ролей, скиллов и команд обновляются, остальные сохраняются. Для замены существующего `harness.yaml` добавь `--force`. Скиллы могут содержать исполняемые скрипты. Контрольная сумма проверяет целостность, поэтому отдельно проверь доверие к источнику.
 
-* `compact-pair` и `feature-delivery` помогают разрабатывать функции.
-* `overnight-autoresearch` проводит автономные эксперименты.
-* `universal-council` собирает мнения специалистов.
-* `ui-studio` и `ui-triad` проектируют, реализуют и проверяют интерфейсы.
-* `chat-ux-research-lab` исследует удобство чатов с агентами.
+Для автономного переноса используй `harness pack export -o harness-pack.tar.gz` и перенеси архив вместе с `SHA256SUMS`. Для установки выполни `harness pack import harness-pack.tar.gz`. Можно явно указать `--sha256 <hex>`. Для публикации в собственном приватном репозитории используй `harness pack push owner/repo --tag v0.1.0`. Перед публикацией проверь содержимое вручную, автоматический поиск секретов основан на шаблонах. Личные файлы `local.env`, `local.yaml` и `state/` остаются на машине.
 
 * **Профили моделей (`harness.yaml`):**
   * `agy-default` — `Carbon` (`frontier`), `Neon` (`reasoning` / `coder`), `Hydrogen` (`fast`);
@@ -134,7 +125,7 @@ git commit -m "init personal harness library"
 
 Рекомендуемый цикл улучшения `harness`:
 1. В шапке **Web UI** выбери профиль (например, **`hybrid-agy-codex`** или **`codex-default`**, чтобы разгрузить недельную квоту Gemini).
-2. Запусти **Team Run** (например, `compact-pair` или `feature-delivery`) с `Workspace Cwd`: `~/projects/harness` и опиши желаемую фичу или правку UI/движка.
+2. Запусти **Team Run** (например, `starter-pair`) с `Workspace Cwd`: `~/projects/harness` и опиши желаемую фичу или правку UI/движка.
 3. Когда команда завершит задачу и прогонит `make test && make build` (или ты задашь ей уточняющие вопросы прямо внизу `Team Room`), обнови установленный бинарник одной командой:
    ```bash
    cd ~/projects/harness && make install
