@@ -153,7 +153,7 @@ function buildChatBlocks(events,curTurn = null) {
 
   for (const ev of events) {
     seq = ev.seq;
-    const p = parsePayload(ev.payload);
+    const p = parsePayload(ev);
     switch (ev.type) {
       case 'user_message':
         curTurn = null;
@@ -307,7 +307,7 @@ export function updateChatTurn(stream) {
     const pos = content?.scrollTop || 0;
     if (content && batch.every(e=>e.type === 'thought_delta')) {
       const followThought = content.scrollHeight-pos-content.clientHeight <= 12;
-      content.append(batch.map(e=>parsePayload(e.payload).text || '').join(''));
+      content.append(batch.map(e=>parsePayload(e).text || '').join(''));
       content.previousElementSibling.textContent = 'Размышления ('+liveTurn.thought.length+' симв.)';
       if (followThought) content.scrollTop = content.scrollHeight;
       return;

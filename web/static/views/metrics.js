@@ -23,7 +23,7 @@ export function tokenSummary(u) {
 export function chatUsage(events) {
   const total = {};
   for (const ev of events) {
-    if (['assistant_message','turn_completed'].includes(ev.type)) add(total,parsePayload(ev.payload).usage);
+    if (['assistant_message','turn_completed'].includes(ev.type)) add(total,parsePayload(ev).usage);
   }
   return tokenSummary(total);
 }
@@ -32,7 +32,7 @@ export function roleMetrics(run, events, selected) {
   const history = new Map();
   for (const ev of events) {
     if (ev.type !== 'turn_completed') continue;
-    const p = parsePayload(ev.payload);
+    const p = parsePayload(ev);
     const row = history.get(ev.agent_id) || {turns_completed:0,tool_calls:0};
     row.turns_completed++;
     row.tool_calls += Number(p.tool_calls_count || 0);

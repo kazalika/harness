@@ -29,15 +29,23 @@ export function sessions(header, list) {
   const query = filter?.dataset.tab === tab ? filter.value : '';
   const focused = filter && document.activeElement === filter;
   const searchLabel = tab === 'runs' ? 'Поиск запусков' : 'Поиск чатов';
+  const creatingChat = state.tab === 'chats' && Boolean(state.creatingChat);
+  const creatingRun = state.tab === 'runs' && Boolean(state.creatingRun);
+  const sections = [
+    { key: 'chats', label: 'Чаты', icon: 'chat', createAction: 'new-chat', createLabel: 'Новый чат', creating: creatingChat },
+    { key: 'runs', label: 'Запуски', icon: 'nodes', createAction: 'new-run', createLabel: 'Новый запуск', creating: creatingRun },
+  ];
   header.innerHTML = `
-    <div class="create-actions">
-      <button class="btn btn-primary" data-action="new-run">${icon('plus')} Новый запуск</button>
-      <button class="btn" data-action="new-chat">${icon('chat')} Новый чат</button>
+    <div class="ledger-nav" role="group" aria-label="Разделы ведомости">${sections.map(s => `
+      <div class="ledger-row${tab === s.key ? ' is-active' : ''}${s.creating ? ' is-creating' : ''}">
+        <button type="button" class="ledger-tab" data-action="sessions" data-sidebar-tab="${s.key}" aria-pressed="${tab === s.key}">
+          ${icon(s.icon)}<span class="ledger-label">${s.label}</span><small class="ledger-count">${state[s.key].length}</small>
+        </button>
+        <button type="button" class="ledger-add" data-action="${s.createAction}" aria-label="${s.createLabel}" title="${s.createLabel}" aria-pressed="${s.creating}">
+          ${icon('plus')}
+        </button>
+      </div>`).join('')}
     </div>
-    <div class="switch">${['chats','runs'].map(key => `
-      <button data-action="sessions" data-sidebar-tab="${key}" aria-pressed="${tab === key}">
-        ${key === 'runs' ? 'Запуски' : 'Чаты'} (${state[key].length})
-      </button>`).join('')}</div>
     <label class="search">${icon('search')}<input type="search" aria-label="${searchLabel}" data-tab="${tab}" placeholder="${searchLabel}…" value="${esc(query)}"></label>`;
   const input = header.querySelector('input');
   if (focused) {

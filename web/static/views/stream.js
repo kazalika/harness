@@ -1,63 +1,56 @@
 // One visible feed at a time. Preserve the reader's position across snapshot refreshes.
 let current;
 let scrollLocked = false;
-let lastTop = 0;
 let frame = 0;
 let lastPaint = 0;
 
-function lock(value) {
-  scrollLocked = value;
+function updateScroll() {
   if (!current) return;
+  const distance = Math.max(0, current.scrollHeight - current.scrollTop - current.clientHeight);
+  scrollLocked = distance > 32;
   const jump = current.nextElementSibling;
-  jump.hidden = !value;
-  if (value) jump.firstElementChild.textContent = current.querySelector('.badge-thinking') ?
-    '↓ Идёт ответ · К концу' : '↓ К концу';
+  const jumpThreshold = Math.max(240, Math.round(current.clientHeight * 0.5));
+  jump.hidden = distance < jumpThreshold;
+  if (!jump.hidden) {
+    const label = current.querySelector('.badge-thinking') ? '↓ Идёт ответ · К концу' : '↓ К концу';
+    if (jump.firstElementChild.textContent !== label) jump.firstElementChild.textContent = label;
+  }
 }
 
 export function follow() {
   if (!current) return;
-  lock(false);
+  scrollLocked = false;
   current.scrollTop = current.scrollHeight;
-  lastTop = current.scrollTop;
+  current.nextElementSibling.hidden = true;
 }
 
 export function isFollowing(el) {
-  if (el && el.scrollHeight-el.scrollTop-el.clientHeight > 48) lock(true);
+  if (el === current) updateScroll();
   return !scrollLocked;
 }
 
 const resize = new ResizeObserver(()=>{
-  if (!scrollLocked) follow();
+  if (scrollLocked) updateScroll();
+  else follow();
 });
 
 export function attachFeed(feed,scope,position) {
   resize.disconnect();
+  current?.removeEventListener('scroll',updateScroll);
   cancelAnimationFrame(frame);
   frame = 0;
   current = feed;
   if (!feed) return;
   feed.dataset.feedScope = scope;
-  feed.insertAdjacentHTML('afterend','<div class="jump-end" hidden><button class="btn btn-sm" data-action="follow">↓ К концу</button></div>');
+  if (!feed.nextElementSibling?.matches('.jump-end')) {
+    feed.insertAdjacentHTML('afterend','<div class="jump-end" hidden><button class="btn btn-sm" data-action="follow">↓ К концу</button></div>');
+  }
   if (position == null) follow();
   else {
-    lock(true);
     feed.scrollTop = position;
-    lastTop = feed.scrollTop;
+    updateScroll();
   }
-  let touchY;
-  feed.addEventListener('wheel',e=>{ if (e.deltaY < 0) lock(true); },{passive:true});
-  feed.addEventListener('touchstart',e=>{ touchY = e.touches[0].clientY; },{passive:true});
-  feed.addEventListener('touchmove',e=>{
-    const y = e.touches[0].clientY;
-    if (y > touchY) lock(true);
-    touchY = y;
-  },{passive:true});
-  feed.addEventListener('scroll',()=>{
-    if (feed !== current) return;
-    if (feed.scrollTop < lastTop) lock(true);
-    else if (feed.scrollTop > lastTop && feed.scrollHeight-feed.scrollTop-feed.clientHeight <= 48) lock(false);
-    lastTop = feed.scrollTop;
-  });
+  feed.addEventListener('scroll',updateScroll);
   resize.observe(feed);
 }
 
@@ -70,6 +63,7 @@ export function scheduleFeed(update) {
     const pinned = isFollowing(current);
     update(current);
     if (pinned) follow();
+    else updateScroll();
   }
   frame = requestAnimationFrame(paint);
 }

@@ -577,8 +577,9 @@ func validateDraftInTempWorkspace(srcHome, kind, id, content string) ([]config.V
 // ChatDetailResponse embeds store.ChatRecord and appends live active status + event history.
 type ChatDetailResponse struct {
 	store.ChatRecord
-	Active bool          `json:"active"`
-	Events []store.Event `json:"events"`
+	Active  bool          `json:"active"`
+	Events  []store.Event `json:"events"`
+	LastSeq int64         `json:"last_seq"`
 }
 
 func (s *Server) handleListChats(w http.ResponseWriter, _ *http.Request) {
@@ -644,13 +645,12 @@ func (s *Server) handleGetChat(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if events == nil {
-		events = []store.Event{}
-	}
+	events, lastSeq := compactEvents(events)
 	writeJSON(w, http.StatusOK, ChatDetailResponse{
 		ChatRecord: *chat,
 		Active:     s.isChatActive(chatID),
 		Events:     events,
+		LastSeq:    lastSeq,
 	})
 }
 
@@ -823,9 +823,48 @@ func (s *Server) handlePromoteChat(w http.ResponseWriter, r *http.Request) {
 
 // --- Team Runs Handlers ---
 
-// RunDetailResponse embeds store.RunRecord and includes the run's board artifacts list.
+// compactEvents only joins adjacent plain text chunks. Preserve unfamiliar
+// payloads, agent switches and turn boundaries exactly as recorded.
+func compactEvents(events []store.Event) ([]store.Event, int64) {
+	out := make([]store.Event, 0)
+	var lastSeq int64
+	var text strings.Builder
+	var pending store.Event
+	flush := func() {
+		if pending.Type == "" {
+			return
+		}
+		// A map of strings always encodes as JSON.
+		pending.Payload, _ = json.Marshal(map[string]string{"text": text.String()})
+		out = append(out, pending)
+		pending = store.Event{}
+		text.Reset()
+	}
+	for _, ev := range events {
+		lastSeq = max(lastSeq, ev.Seq)
+		if ev.Type != pending.Type || ev.AgentID != pending.AgentID {
+			flush()
+		}
+		if ev.Type == "thought_delta" || ev.Type == "text_delta" {
+			var payload map[string]*string
+			if json.Unmarshal(ev.Payload, &payload) == nil && len(payload) == 1 && payload["text"] != nil {
+				pending = ev
+				text.WriteString(*payload["text"])
+				continue
+			}
+			flush()
+		}
+		out = append(out, ev)
+	}
+	flush()
+	return out, lastSeq
+}
+
+// RunDetailResponse includes the board and a cursor for resuming the live stream.
 type RunDetailResponse struct {
 	store.RunRecord
+	Events    []store.Event        `json:"events"`
+	LastSeq   int64                `json:"last_seq"`
 	Artifacts []store.ArtifactMeta `json:"artifacts"`
 }
 
@@ -880,7 +919,15 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("id")
-	rec, err := s.eng.Store().GetRun(runID)
+	var rec *store.RunRecord
+	var events []store.Event
+	var err error
+	if r.URL.Query().Get("events") == "0" {
+		// Status refreshes already have a live subscription.
+		rec, err = s.eng.Store().GetRun(runID)
+	} else {
+		rec, events, err = s.eng.Store().RunSnapshot(runID)
+	}
 	if err != nil {
 		writeJSONError(w, mapStoreError(err), err.Error())
 		return
@@ -889,7 +936,10 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	if err != nil || artifacts == nil {
 		artifacts = []store.ArtifactMeta{}
 	}
+	events, lastSeq := compactEvents(events)
 	writeJSON(w, http.StatusOK, RunDetailResponse{
+		Events:    events,
+		LastSeq:   lastSeq,
 		RunRecord: *rec,
 		Artifacts: artifacts,
 	})

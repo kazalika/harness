@@ -55,10 +55,10 @@ export function teamSheet(team, run = {}, events = [], selected, mini = false) {
   for (const ev of events) {
     const id = ev.agent_id;
     if (ev.type === 'message_queued') {
-      const p = parsePayload(ev.payload);
+      const p = parsePayload(ev);
       messages.push({...p, from:p.from || id});
     } else if (ev.type === 'message_delivered') {
-      const p = parsePayload(ev.payload);
+      const p = parsePayload(ev);
       const ids = p.message_ids || [];
       for (const mid of ids) delivered.add(mid);
       context.set(p.agent_id || id, ids.at(-1));
@@ -66,8 +66,9 @@ export function teamSheet(team, run = {}, events = [], selected, mini = false) {
       context.delete(id);
       tools.delete(id);
     } else if (['tool_call','tool_call_update'].includes(ev.type)) {
-      const p = parsePayload(ev.payload);
-      if (ev.type === 'tool_call' || tools.get(id)?.tool_call_id === p.tool_call_id) tools.set(id,p);
+      const p = parsePayload(ev);
+      if (ev.type === 'tool_call') tools.set(id,p);
+      else if (tools.get(id)?.tool_call_id === p.tool_call_id) tools.set(id,{...tools.get(id), ...p});
     }
   }
   for (const m of messages) {
@@ -95,7 +96,7 @@ export function teamSheet(team, run = {}, events = [], selected, mini = false) {
       if (key.startsWith('waiting')) label = 'Ждёт ответа';
       if (active(id)) {
         const finished = ['completed','failed','cancelled'].includes(tools.get(id)?.tool_status);
-        const tool = !finished && a.current_tool;
+        const tool = !finished && (tools.get(id)?.tool_name || a.current_tool);
         icon = tool ? '⚙' : '●';
         label = tool || 'Думает · ход ' + (Number(a.turns_completed || 0)+1);
       } else if (pending.has(id) && ['idle','hibernated'].includes(key)) {
@@ -269,11 +270,11 @@ function blueprint(data, width, mini, selected, action, runId) {
     ${field}<rect x="${inset}" y="${inset}" width="${W - inset * 2}" height="${H - inset * 2}" fill="none" stroke="currentColor" class="field-frame"/>
     ${crosses}${counts.map((_, i) => zone(x(i) + w / 2, inset / 2 + 3, String.fromCharCode(65 + i))).join('')}
     ${Array.from({ length: rows }, (_, i) => zone(inset / 2, y(i) + h / 2 + 3, mini ? i + 1 : two(i + 1))).join('')}
-    ${edges.map(wire).join('')}
+    <g>${edges.map(wire).join('')}
     ${Array.from(joints, (pair) => {
       const [x, y] = pair.split(',');
       return `<circle class="solder" cx="${x}" cy="${y}" r="${mini ? 2.3 : 3.5}"/>`;
-    }).join('')}${nodes.map(node).join('')}
+    }).join('')}</g>${nodes.map(node).join('')}
     ${
       mini
         ? ''

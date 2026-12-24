@@ -52,15 +52,15 @@ export function saveDrafts() {
   document.querySelectorAll('[data-draft]').forEach(save);
 }
 
-export function restoreDrafts(chatId,runId) {
-  for (const el of document.querySelectorAll('[data-context-key]:not([data-draft])')) {
+export function restoreDrafts(chatId,runId,root=document) {
+  for (const el of root.querySelectorAll('[data-context-key]:not([data-draft])')) {
     el.dataset.draft = 'paths.' + el.dataset.contextKey;
     el.value = read(el.dataset.draft).text ?? el.value;
     el.dataset.saved = JSON.stringify({text:el.value});
   }
   const fields = {'chat-input':'chat.'+chatId,'run-msg-input':'run.'+runId,
     'chat-initial-prompt':'new_chat','run-goal':'new_run'};
-  for (const el of document.querySelectorAll('#chat-input,#run-msg-input,#chat-initial-prompt,#run-goal,.ask-reply-input')) {
+  for (const el of root.querySelectorAll('#chat-input,#run-msg-input,#chat-initial-prompt,#run-goal,.ask-reply-input:not([data-draft])')) {
     const key = fields[el.id] || 'ask.'+runId;
     const draft = read(key);
     el.dataset.draft = key;

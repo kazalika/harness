@@ -1598,3 +1598,131 @@ func TestDrainRejectsMessagesAndForceCancels(t *testing.T) {
 		t.Fatal(info, err)
 	}
 }
+
+func TestRunDetailSnapshotAndSSEResume(t *testing.T) {
+	env := setupTestServer(t, nil)
+	run, err := env.st.CreateRun(store.RunRecord{Goal: "snapshot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	get := func(path string) io.ReadCloser {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, env.baseURL+"/api/"+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+env.authToken)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			t.Fatalf("%s: %s", path, resp.Status)
+		}
+		return resp.Body
+	}
+	path := "runs/" + run.ID
+	detail := func(query string) server.RunDetailResponse {
+		t.Helper()
+		body := get(path + query)
+		defer body.Close()
+		var d server.RunDetailResponse
+		if err := json.NewDecoder(body).Decode(&d); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	if d := detail(""); d.Events == nil || len(d.Events) != 0 || d.LastSeq != 0 {
+		t.Fatalf("empty snapshot: %+v", d)
+	}
+
+	var journal bytes.Buffer
+	enc := json.NewEncoder(&journal)
+	var seq int64
+	add := func(kind, agent, payload string) {
+		seq += 2 // The cursor must be independent of array length.
+		if err := enc.Encode(store.Event{Seq: seq, Type: kind, AgentID: agent, Payload: json.RawMessage(payload)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("turn_started", "a", "{}")
+	for i := 0; i < 2100; i++ {
+		add("thought_delta", "a", `{"text":"я "}`)
+	}
+	add("thought_delta", "b", `{"text":"other"}`)
+	add("message_queued", "a", `{"to":"b","summary":"hi"}`)
+	add("tool_call", "a", `{"tool_name":"read"}`)
+	add("tool_call_update", "a", `{"tool_status":"completed"}`)
+	add("turn_completed", "a", `{"text":"done","usage":{"total_tokens":42}}`)
+	add("turn_started", "a", "{}")
+	add("text_delta", "a", `{"text":"keep","extra":1}`)
+	for i := 0; i < 2100; i++ {
+		add("text_delta", "a", `{"text":"x"}`)
+	}
+	journal.WriteString(`{"seq":`) // Recovery belongs to the writer, never to GET.
+	file := filepath.Join(env.st.RunDir(run.ID), "events.jsonl")
+	if err := os.WriteFile(file, journal.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := detail("")
+	if d.ID != run.ID || d.Goal != run.Goal || d.LastSeq != seq || len(d.Events) != 10 {
+		t.Fatalf("snapshot id=%q goal=%q cursor=%d events=%d", d.ID, d.Goal, d.LastSeq, len(d.Events))
+	}
+	for i, want := range []string{"{}", `{"text":"` + strings.Repeat("я ", 2100) + `"}`,
+		`{"text":"other"}`, `{"to":"b","summary":"hi"}`, `{"tool_name":"read"}`,
+		`{"tool_status":"completed"}`, `{"text":"done","usage":{"total_tokens":42}}`, "{}",
+		`{"text":"keep","extra":1}`, `{"text":"` + strings.Repeat("x", 2100) + `"}`} {
+		if got := string(d.Events[i].Payload); got != want {
+			t.Fatalf("event %d: got %q, want %q", i, got, want)
+		}
+	}
+	if d.Events[1].Type != "thought_delta" || d.Events[2].AgentID != "b" || d.Events[9].Type != "text_delta" {
+		t.Fatal("delta boundary lost")
+	}
+	if refresh := detail("?events=0"); refresh.ID != run.ID || len(refresh.Events) != 0 {
+		t.Fatal("expected metadata only")
+	}
+	if data, err := os.ReadFile(file); err != nil || !bytes.Equal(data, journal.Bytes()) {
+		t.Fatalf("GET changed journal or failed to read: %v", err)
+	}
+	appendMessage := func() {
+		if _, err := env.st.AppendRunEvent(run.ID, "user_message", "a", map[string]string{"text": "next"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendMessage()
+	stream := get(fmt.Sprintf("%s/events?after_seq=%d", path, d.LastSeq))
+	defer stream.Close()
+	appendMessage()
+	scan := bufio.NewScanner(stream)
+	for n := int64(1); n <= 2; {
+		if !scan.Scan() {
+			t.Fatalf("missing SSE event %d: %v", n, scan.Err())
+		}
+		if data, ok := strings.CutPrefix(scan.Text(), "data: "); ok {
+			var ev store.Event
+			if err := json.Unmarshal([]byte(data), &ev); err != nil || ev.Seq != seq+n || ev.Type != "user_message" {
+				t.Fatalf("unexpected SSE event %s: %v", data, err)
+			}
+			n++
+		}
+	}
+
+	chat, err := env.st.CreateChat(store.ChatRecord{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, chunk := range []string{"one", "two"} {
+		if _, err := env.st.AppendChatEvent(chat.ID, "text_delta", "assistant", map[string]string{"text": chunk}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body := get("chats/" + chat.ID)
+	defer body.Close()
+	var c server.ChatDetailResponse
+	if err := json.NewDecoder(body).Decode(&c); err != nil || c.LastSeq != 2 || len(c.Events) != 1 || string(c.Events[0].Payload) != `{"text":"onetwo"}` {
+		t.Fatalf("chat snapshot: %+v, %v", c, err)
+	}
+}

@@ -91,14 +91,18 @@ function toast(msg, durationMs = 2500) {
   setTimeout(() => el.remove(), durationMs);
 }
 
-function parsePayload(raw) {
-  if (!raw) return {};
-  if (typeof raw === 'object') return raw;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return {};
+// Modern journals already contain objects. Decode legacy JSON strings once
+// per event and let the cache go with the session history.
+const payloads = new WeakMap();
+function parsePayload(event) {
+  const raw = event.payload;
+  if (raw && typeof raw === 'object') return raw;
+  if (!payloads.has(event)) {
+    let value;
+    try { value = raw && JSON.parse(raw); } catch { /* Malformed legacy payload. */ }
+    payloads.set(event, value || {});
   }
+  return payloads.get(event);
 }
 
 function formatDuration(ms) {

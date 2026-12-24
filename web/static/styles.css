@@ -1528,14 +1528,12 @@ textarea:focus {
 .role {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;background:var(--bg-root);padding:14px;border:1px solid var(--rule-2);}
 .role strong,.role label:has([data-field=persona_id]) {grid-column:1/-1}
 .role label {font-size:12px;color:var(--text-muted)}
-.row,.switch,.brand,nav,.agent-card strong,.role strong,.search,.create-actions {
+.row,.switch,.brand,nav,.agent-card strong,.role strong,.search {
   display:flex; align-items:center; gap:8px; min-width:0;
 }
 .row {justify-content:space-between}
 .conn-badge {width:6px;height:6px;flex:none;background:var(--amber);margin:0 auto 0 3px}
 .conn-live {background:var(--green)}
-.create-actions {gap:4px}
-.create-actions button {flex:auto;height:34px;font-size:12px;padding-inline:7px}
 .search {padding:0 10px;color:var(--text-dim);background:var(--bg-elevated);}
 .search:focus-within,.composer-inner:focus-within,.run-composer:focus-within {box-shadow:0 0 0 1px var(--text-dim)}
 input[type=search] {font:inherit;color:var(--text);background:none;border:0;outline:0;width:100%;min-width:0;height:32px;font-size:13px}
@@ -1930,7 +1928,40 @@ h4,.ledger-title,.brief-label,.msg-author {font:600 var(--sm)/1.4 var(--f-stamp)
 .switch button {height:var(--h2);display:flex;align-items:center;justify-content:center;gap:5px;white-space:nowrap;padding:0 9px;font-size:var(--sm)}
 .switch button+button {border-left:var(--light)}
 .switch [aria-pressed=true] {background:var(--seg-on-bg);color:var(--seg-on-fg)}
-.create-actions button {height:var(--h1);padding-inline:4px;font-size:var(--sm)}
+.ledger-nav {border:var(--light);background:var(--paper-hi)}
+.ledger-row {display:flex;align-items:center;min-width:0}
+.ledger-row + .ledger-row {border-top:var(--light)}
+.ledger-nav button {
+  display:flex;align-items:center;height:var(--h1);min-height:26px;min-width:26px;
+  padding:0;border:0;background:transparent;color:var(--muted);
+  font:500 var(--sm)/1.2 var(--f-ui);
+}
+.ledger-nav .ledger-tab {flex:1;gap:7px;padding-inline:9px;white-space:nowrap}
+.ledger-nav svg {width:14px;height:14px;flex:none}
+.ledger-label {min-width:0;overflow:hidden;text-overflow:ellipsis}
+.ledger-count {margin-left:auto;flex:none;font:500 var(--sm)/1 var(--f-data);color:inherit;opacity:.78}
+.ledger-nav .ledger-add {flex:none;width:var(--h1);line-height:var(--h1);justify-content:center;border-left:var(--light)}
+.ledger-nav .ledger-tab:hover {background:var(--paper-3);color:var(--ink)}
+.ledger-nav .ledger-add:hover {
+  background:var(--blue-12);color:var(--blue-ink);
+  border-left-color:color-mix(in srgb,var(--blue) 32%,transparent);
+}
+.ledger-row.is-active button {background:var(--seg-on-bg);color:var(--seg-on-fg)}
+.ledger-row.is-active .ledger-tab {font-weight:600}
+.ledger-row.is-active .ledger-add {border-left-color:color-mix(in srgb,var(--seg-on-fg) 24%,transparent)}
+.ledger-row.is-active .ledger-tab:hover {
+  background:color-mix(in srgb,var(--seg-on-fg) 8%,var(--seg-on-bg));color:var(--seg-on-fg);
+}
+.ledger-row.is-creating .ledger-tab {background:var(--blue-06);color:var(--blue-ink)}
+.ledger-row.is-active.is-creating .ledger-tab {background:var(--blue-12);box-shadow:inset 3px 0 0 var(--blue)}
+.ledger-row.is-creating .ledger-tab svg {color:var(--blue)}
+.ledger-row.is-creating .ledger-tab:hover {background:color-mix(in srgb,var(--blue) 18%,transparent);color:var(--blue-ink)}
+.ledger-row.is-active .ledger-add:hover,
+.ledger-row.is-creating .ledger-add {background:var(--blue);color:var(--on-blue);border-left-color:var(--blue)}
+.ledger-row.is-creating .ledger-add:hover {background:var(--blue-hover);color:var(--on-blue);border-left-color:var(--blue-hover)}
+.ledger-nav button:focus-visible {outline:2px solid var(--blue);outline-offset:-2px}
+.ledger-row.is-active:not(.is-creating) button:focus-visible {outline-color:var(--seg-on-fg)}
+.ledger-row.is-creating .ledger-add:focus-visible {outline-color:var(--on-blue)}
 .btn-primary {background:var(--blue);color:var(--on-blue)}
 .btn-primary:hover:not(:disabled) {background:var(--blue-hover)}
 .btn-sm,.run-actions .btn,.chat-controls .btn {height:var(--h2);padding:0 8px;font-size:var(--sm)}
@@ -2075,6 +2106,9 @@ html.resizing,html.resizing * {cursor:col-resize !important;user-select:none !im
 #peek pre i::before {content:attr(data-line)}
 #peek .highlight {background:var(--blue-12);color:var(--blue-ink);box-shadow:inset 2px 0 var(--blue)}
 @media (prefers-reduced-motion:no-preference) {
+  .ledger-nav button:enabled:active {transform:none}
+  .ledger-add svg {transition:transform 140ms var(--ease)}
+  .ledger-add:enabled:active svg {transform:scale(.88)}
   .node-k {transition:transform 140ms var(--ease)}
   .node:active .node-k {transform:scale(.96)}
   .lock .node-k {animation:press 200ms var(--ease)}
@@ -2088,7 +2122,7 @@ html.resizing,html.resizing * {cursor:col-resize !important;user-select:none !im
   .quotas {gap:6px}
   .sidebar {padding:10px}
   .switch button {padding-inline:6px}
-  .run-header .switch svg,.create-actions svg {display:none}
+  .run-header .switch svg {display:none}
   .run-kpis {gap:6px}
   .perm-actions .btn {padding-inline:5px}
 }

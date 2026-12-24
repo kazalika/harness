@@ -235,9 +235,13 @@ func (j *eventJournal) subscribe(afterSeq int64) ([]Event, <-chan Event, func(),
 	if err := j.initLocked(); err != nil {
 		return nil, nil, nil, err
 	}
-	replay, err := j.readAfterLocked(afterSeq)
-	if err != nil {
-		return nil, nil, nil, err
+	var replay []Event
+	if afterSeq < j.nextSeq-1 {
+		var err error
+		replay, err = j.readAfterLocked(afterSeq)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 	}
 
 	j.nextSubID++

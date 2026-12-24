@@ -598,6 +598,26 @@ func (s *Store) ReadRunEvents(runID string, afterSeq int64) ([]Event, error) {
 	return s.runJournal(runID).readAfter(afterSeq)
 }
 
+// RunSnapshot reads metadata and history under the same locks, without
+// initializing (and potentially repairing) the journal on a read-only GET.
+func (s *Store) RunSnapshot(runID string) (*RunRecord, []Event, error) {
+	if err := validateRecordID(runID); err != nil {
+		return nil, nil, err
+	}
+	lock := s.recordLock("run:" + runID)
+	lock.Lock()
+	defer lock.Unlock()
+	j := s.runJournal(runID)
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	rec, err := s.getRunUnlocked(runID)
+	if err != nil {
+		return nil, nil, err
+	}
+	events, err := j.readAfterLocked(0)
+	return rec, events, err
+}
+
 // SubscribeRun atomically replays events after afterSeq and opens a live event stream for runID.
 func (s *Store) SubscribeRun(runID string, afterSeq int64) ([]Event, <-chan Event, func(), error) {
 	if err := validateRecordID(runID); err != nil {

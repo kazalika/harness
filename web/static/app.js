@@ -1,3 +1,4 @@
+import {fragment, patch} from './views/patch.js';
 import {syncUpgrade, refreshUpgrade, previousView} from './upgrade.js';
 import {contextField, contextPaths, workspacePaths} from './views/context.js';
 import {roleMetrics} from './views/metrics.js';
@@ -228,7 +229,7 @@ function connectGlobalSSE() {
         if (state.tab === 'chats' && !state.creatingChat && state.activeChat && ev.scope === 'run') {
           const referencesRun = state.chatEvents.some((x) => {
             if (x.type !== 'chat_spawned_run' && x.type !== 'chat_promoted_to_team') return false;
-            return parsePayload(x.payload).run_id === ev.target_id;
+            return parsePayload(x).run_id === ev.target_id;
           });
           if (referencesRun) {
             renderMainStage();
@@ -408,6 +409,8 @@ function renderStageContent() {
       const room = stage.querySelector('.run-cockpit');
       room.dataset.id = state.activeRun.id;
       room.dataset.mode = state.mode;
+      paintRunFeed(room.querySelector('#run-feed-stream'));
+      paintRunFeed(room.querySelector('.team-history'));
       if (oldView !== state.mode) room.classList.add('entering');
       const goal = stage.querySelector('.goal');
       if (goal) {
@@ -499,7 +502,7 @@ async function selectChat(chatId) {
     state.chatGenerating = Boolean(detail.active);
     renderAll();
 
-    const maxSeq = state.chatEvents.reduce((acc, ev) => Math.max(acc, Number(ev.seq || 0)), 0);
+    const maxSeq = detail.last_seq ?? state.chatEvents.at(-1)?.seq ?? 0;
     connectChatSSE(chatId, maxSeq);
   } catch (err) {
     toast(`Не удалось открыть чат: ${err.message}`);
@@ -515,7 +518,8 @@ function connectChatSSE(chatId, afterSeq) {
     try { ev = JSON.parse(e.data); } catch { return; }
     if (!ev) return;
 
-    if (state.chatEvents.some((x) => x.seq === ev.seq)) return;
+    if (!(ev.seq > afterSeq)) return;
+    afterSeq = ev.seq;
     state.chatEvents.push(ev);
 
     if (ev.type === 'user_message' || ev.type === 'thought_delta' || ev.type === 'text_delta' || ev.type === 'tool_call') {
@@ -526,14 +530,14 @@ function connectChatSSE(chatId, afterSeq) {
       loadChatsList().then(renderSidebar);
     }
     if (ev.type === 'session_info') {
-      const p = parsePayload(ev.payload);
+      const p = parsePayload(ev);
       if (p.title && state.activeChat) {
         state.activeChat.title = p.title;
         loadChatsList().then(renderSidebar);
       }
     }
     if (ev.type === 'autonomy_updated') {
-      const p = parsePayload(ev.payload);
+      const p = parsePayload(ev);
       if (p.autonomy && state.activeChat) {
         state.activeChat.autonomy = p.autonomy;
       }
@@ -566,7 +570,7 @@ function openPromoteModal() {
 
   const lastUser = [...state.chatEvents].reverse().find((e) => e.type === 'user_message');
   const suggestedGoal = lastUser
-    ? `Выполнить и проверить задачу на основе чата «${c.title}» (контекст опубликован на доске в chat-context.md):\n${parsePayload(lastUser.payload).text || ''}`
+    ? `Выполнить и проверить задачу на основе чата «${c.title}» (контекст опубликован на доске в chat-context.md):\n${parsePayload(lastUser).text || ''}`
     : `Продолжить и выполнить задачу из чата «${c.title}» (см. chat-context.md на доске)`;
 
   const teamOptions = state.catalog.teams.map((t) => {
@@ -705,7 +709,7 @@ async function selectRun(runId) {
     if (state.tab !== 'runs' || state.activeRunId !== runId) return;
     state.activeRun = detail;
     state.runArtifacts = detail.artifacts || [];
-    state.runEvents = [];
+    state.runEvents = detail.events || [];
 
     state.selectedArtifact = null;
     state.artifactRawMode = false;
@@ -717,66 +721,182 @@ async function selectRun(runId) {
       state.selectedArtifact = null;
     }
 
+    if (state.activeRun !== detail || state.tab !== 'runs' || state.activeRunId !== runId || state.creatingRun) return;
     renderAll();
-
-    if (state.activeRunId === runId && (state.tab === 'runs' || state.tab === 'library')) connectRunSSE(runId, 0);
+    connectRunSSE(runId, detail.last_seq ?? state.runEvents.at(-1)?.seq ?? 0);
   } catch (err) {
     toast(`Не удалось открыть запуск: ${err.message}`);
   }
 }
 
-function connectRunSSE(runId, afterSeq) {
-  if (runES) runES.close();
-  runES = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events?after_seq=${afterSeq}`);
-  runES.onmessage = async (e) => {
-    if (state.activeRunId !== runId) return;
-    let ev = null;
-    try { ev = JSON.parse(e.data); } catch { return; }
-    if (!ev) return;
+const syncRunTypes = new Set([
+  'run_started', 'run_continued', 'run_waiting_user', 'user_message', 'agent_hibernated', 'agent_resumed',
+  'turn_started', 'turn_completed', 'turn_cancelled_or_failed',
+  'permission_requested', 'permission_resolved', 'agent_asked_user',
+  'artifact_updated', 'member_updated', 'autonomy_updated', 'run_wrapping_up', 'run_paused', 'run_resumed',
+  'run_completed', 'run_failed', 'run_stopped',
+]);
 
-    if (state.runEvents.some((x) => x.seq === ev.seq)) return;
-    state.runEvents.push(ev);
+function paintRunFeed(feed) {
+  if (!feed) return;
+  const filter = feed.id === 'run-feed-stream' ? state.runAgentFilter : 'all';
+  renderRunFeed(feed,state.activeRun,state.runEvents,filter);
+  if (feed.querySelector('.ask-reply-input:not([data-draft])')) {
+    restoreDrafts(state.activeChat?.id,state.activeRun.id,feed);
+  }
+}
 
-    // Deltas are consumed only by the open trace. Keep controls and graph stable.
-    if (ev.type === 'thought_delta' || ev.type === 'text_delta') {
-      const trace = document.getElementById('run-feed-stream');
-      if (trace && state.runAgentFilter === ev.agent_id) {
-        scheduleFeed(feed=>{
-          feed.innerHTML = renderRunFeed(state.activeRun,state.runEvents,state.runAgentFilter);
-        });
+function updateRoomMetrics(stage) {
+  const r = state.activeRun;
+  const id = state.runAgentFilter;
+  patch(stage.querySelector('.run-kpis'),fragment(renderRunKPIs(r)));
+  const summary = stage.querySelector('#configure > small');
+  if (summary && r.agents?.[id]) patch(summary,fragment(roleSummary(r.agents[id])));
+  for (const node of stage.querySelectorAll('.role-metrics')) {
+    patch(node,fragment(roleMetrics(r,state.runEvents,id)));
+  }
+}
+
+function updateRoomStatus(stage) {
+  const r = state.activeRun;
+  patch(stage.querySelector('.run-title-group .indicator'),fragment(indicator(r.status)));
+  const tab = stage.querySelector('button[data-mode=artifacts]');
+  tab.lastChild.textContent = ` Артефакты (${state.runArtifacts.length})`;
+  const pane = stage.querySelector('.artifacts-pane');
+  if (pane) patch(pane,fragment(renderArtifacts(r)));
+  const actions = stage.querySelector('.run-actions');
+  const fresh = fragment(renderRunActions(r));
+  const ops = el => Array.from(el.querySelectorAll('[data-op]'),b=>b.dataset.op).join();
+  if (ops(actions) !== ops(fresh)) actions.replaceWith(fresh);
+  else if (actions.querySelector('input').value !== fresh.querySelector('input').value) {
+    replaceOptions(actions.querySelector('input'),fresh.querySelector('template').innerHTML);
+  }
+
+  const input = stage.querySelector('#run-msg-input');
+  if (input) {
+    const {placeholder,composerPlaceholder,composerBtnLabel} = composerLabels(r);
+    input.placeholder = placeholder;
+    input.title = composerPlaceholder;
+    const interrupt = stage.querySelector('#run-msg-interrupt');
+    interrupt.disabled = !isActivelyExecutingRunStatus(r.status);
+    if (interrupt.disabled) interrupt.checked = false;
+    interrupt.closest('label').classList.toggle('disabled',interrupt.disabled);
+    input.form.querySelector('button[type=submit]').firstChild.textContent = composerBtnLabel+' ';
+  }
+}
+
+function connectRunSSE(runId, lastSeq) {
+  runES?.close();
+  const path = '/api/runs/' + encodeURIComponent(runId);
+  const source = runES = new EventSource(path+'/events?after_seq='+lastSeq);
+  const active = () => runES === source && state.activeRunId === runId;
+  let frame, statusDirty = false, historyDirty = false, metricsDirty = false;
+
+  function scheduleRoom(status, history) {
+    if (state.tab !== 'runs' || state.creatingRun) return;
+    statusDirty ||= status;
+    historyDirty ||= history;
+    if (frame) return;
+    frame = requestAnimationFrame(()=>{
+      frame = null;
+      if (!active()) return;
+      const stage = document.getElementById('main-stage');
+      if (stage.querySelector('.run-cockpit')?.dataset.id !== runId) return;
+      if (statusDirty) updateRoomStatus(stage);
+      if (metricsDirty || statusDirty) updateRoomMetrics(stage);
+      const canvas = stage.querySelector('.canvas');
+      if (canvas) {
+        const team = state.catalog.teams.find(t=>t.id === state.activeRun.team_id);
+        patch(canvas,fragment(graph(state.activeRun,team,state.runEvents,state.runAgentFilter)));
       }
+      if (historyDirty) paintRunFeed(stage.querySelector('.team-history'));
+      statusDirty = historyDirty = metricsDirty = false;
+    });
+  }
+
+  let syncing = false, pending = false;
+  function scheduleRunSync() {
+    if (syncing) {
+      pending = true;
       return;
     }
-
-    // Refresh run snapshot & artifacts on state-changing events
-    const syncRunTypes = new Set([
-      'run_started', 'run_continued', 'run_waiting_user', 'user_message', 'agent_hibernated', 'agent_resumed',
-      'turn_started', 'tool_call', 'tool_call_update', 'turn_completed', 'turn_cancelled_or_failed',
-      'permission_requested', 'permission_resolved', 'agent_asked_user',
-      'artifact_updated', 'member_updated', 'autonomy_updated', 'run_wrapping_up', 'run_paused', 'run_resumed',
-      'run_completed', 'run_failed', 'run_stopped',
-    ]);
-    if (syncRunTypes.has(ev.type)) {
+    syncing = true;
+    setTimeout(async ()=>{
+      if (!active()) return;
+      pending = false;
       try {
-        const latest = await api(`/api/runs/${encodeURIComponent(runId)}`);
-        if (state.activeRunId === runId) {
-          state.activeRun = latest;
-          state.runArtifacts = latest.artifacts || [];
-          if (ev.type === 'artifact_updated') {
-            const p = parsePayload(ev.payload);
-            if (!state.selectedArtifactName || state.selectedArtifactName === p.name) {
-              await loadArtifactContent(runId, p.name, false);
-            }
-          }
+        const latest = await api(path+'?events=0');
+        if (!active()) return;
+        mergeToolCounts(latest);
+        state.activeRun = latest;
+        state.runArtifacts = latest.artifacts || [];
+        const selected = state.runArtifacts.find(a=>a.name === state.selectedArtifactName) || state.runArtifacts[0];
+        if (selected && (selected.name !== state.selectedArtifact?.name || selected.revision !== state.selectedArtifact?.revision)) {
+          await loadArtifactContent(runId,selected.name,false);
+          if (!active()) return;
         }
-      } catch {
-        // ignore transient refresh failure
+        scheduleRoom(true,true);
+        if (document.getElementById('run-feed-stream')) scheduleFeed(paintRunFeed);
+      } catch (err) {
+        if (active()) toast('Не удалось обновить запуск: '+err.message);
+      } finally {
+        syncing = false;
+        if (active() && pending) scheduleRunSync();
+      }
+    },200);
+  }
+
+  // Count actual calls, never their progress updates. A snapshot can already
+  // include a call queued for SSE delivery, so use the journal as a lower bound.
+  const tools = new Map();
+  const calls = new Map();
+  let totalCalls = 0;
+  function recordCall(ev) {
+    totalCalls++;
+    calls.set(ev.agent_id,(calls.get(ev.agent_id) || 0) + 1);
+    tools.set(ev.agent_id,parsePayload(ev).tool_call_id);
+  }
+  function mergeToolCounts(run) {
+    if (run.metrics) run.metrics.total_tool_calls = Math.max(run.metrics.total_tool_calls || 0,totalCalls);
+    for (const [id,count] of calls) {
+      const agent = run.agents?.[id];
+      if (agent) agent.tool_calls = Math.max(agent.tool_calls || 0,count);
+    }
+  }
+  for (const ev of state.runEvents) if (ev.type === 'tool_call') recordCall(ev);
+  source.onmessage = e => {
+    if (!active()) return;
+    let ev;
+    try { ev = JSON.parse(e.data); } catch { return; }
+    if (!ev || !(ev.seq > lastSeq)) return;
+    lastSeq = ev.seq;
+    state.runEvents.push(ev);
+
+    const delta = ev.type === 'thought_delta' || ev.type === 'text_delta';
+    const tool = ev.type === 'tool_call' || ev.type === 'tool_call_update';
+    if (tool) {
+      const agent = state.activeRun.agents?.[ev.agent_id];
+      const p = parsePayload(ev);
+      if (ev.type === 'tool_call') {
+        recordCall(ev);
+        mergeToolCounts(state.activeRun);
+        metricsDirty = true;
+      }
+      if (agent && (!tools.has(ev.agent_id) || tools.get(ev.agent_id) === p.tool_call_id)) {
+        const done = ['completed','failed','cancelled'].includes(p.tool_status);
+        agent.current_tool = done ? '' : p.tool_name || agent.current_tool;
+        agent.status = done ? 'thinking' : 'tool';
       }
     }
-
-    if (state.activeRunId === runId && state.tab === 'runs' && !state.creatingRun) {
-      renderMainStage();
+    if (syncRunTypes.has(ev.type)) scheduleRunSync();
+    if (delta || tool) {
+      if (state.runAgentFilter === ev.agent_id && document.getElementById('run-feed-stream')) scheduleFeed(paintRunFeed);
+      if (tool) scheduleRoom(false,false);
+      return;
     }
+    if (ev.type === 'usage_update') return;
+    if (document.getElementById('run-feed-stream')) scheduleFeed(paintRunFeed);
+    scheduleRoom(false,true);
   };
 }
 
@@ -831,16 +951,22 @@ function tickRunTimer() {
   }
 }
 
-function renderRunComposer(r, memberIds, isActivelyRunning) {
-  const defaultTarget = (state.runMsgTarget && memberIds.includes(state.runMsgTarget))
-    ? state.runMsgTarget
-    : (state.runAgentFilter !== 'all' && memberIds.includes(state.runAgentFilter) ? state.runAgentFilter : r.entry_agent_id);
+function composerLabels(r) {
+  const isActivelyRunning = isActivelyExecutingRunStatus(r.status);
   const composerPlaceholder = isActivelyRunning
     ? 'Написать @участнику команды (Enter — отправить, Shift+Enter — новая строка)…'
     : 'Дать команде следующую задачу или задать вопрос @участнику (память и артефакты сохранены)…';
   // The ready / waiting_user state accepts follow-ups without starting a new run.
   const composerBtnLabel = isActivelyRunning ? 'Отправить' : 'Продолжить';
   const placeholder = r.status === 'waiting_user' ? 'Ответить команде…' : 'Сообщение…';
+  return {composerPlaceholder,composerBtnLabel,placeholder};
+}
+
+function renderRunComposer(r, memberIds, isActivelyRunning) {
+  const defaultTarget = (state.runMsgTarget && memberIds.includes(state.runMsgTarget))
+    ? state.runMsgTarget
+    : (state.runAgentFilter !== 'all' && memberIds.includes(state.runAgentFilter) ? state.runAgentFilter : r.entry_agent_id);
+  const {composerPlaceholder,composerBtnLabel,placeholder} = composerLabels(r);
   return `
         <form id="form-send-run-msg" class="run-composer">
           ${picker(`id="run-msg-target" class="select-sm" title="Получатель в команде"`, `${memberIds.map((id) => `<option value="${escapeHTML(id)}" ${defaultTarget === id ? 'selected' : ''}>@${escapeHTML(id)}${id === r.entry_agent_id ? ' (вход)' : ''}</option>`).join('')}`, `Получатель в команде`)}
@@ -853,20 +979,38 @@ function renderRunComposer(r, memberIds, isActivelyRunning) {
         </form>
   `;
 }
-function renderTeamRoomView() {
-  const r = state.activeRun;
-  const teamDef = state.catalog.teams.find((t) => t.id === r.team_id);
 
-  const agentsMap = r.agents || {};
-  const memberIds = [...new Set([
-    ...(teamDef?.members || []).map(m => m.id),
-    ...Object.keys(agentsMap)
-  ])];
-
+function renderRunActions(r) {
   const isTerminal = isTerminalRunStatus(r.status);
   const isPaused = r.status === 'paused' || r.status === 'paused_quota' || r.status === 'paused_interrupted';
+  const runAutonomy = normalizeAutonomyUI(r.autonomy || 'workspace-auto');
   const isActivelyRunning = isActivelyExecutingRunStatus(r.status);
+  return `<div class="run-actions">
+          ${picker(`id="live-run-autonomy" class="select-sm" aria-label="Доступ команды" title="Переключить режим доступа для всех ролей"`, `${runAutonomy === 'mixed' ? `<option value="mixed" selected disabled>По ролям (смешанный)</option>` : ''}
+            <option value="full-auto" ${runAutonomy === 'full-auto' ? 'selected' : ''}>Полный доступ (всем)</option>
+            <option value="workspace-auto" ${runAutonomy === 'workspace-auto' ? 'selected' : ''}>Рабочая папка (всем)</option>
+            <option value="supervised" ${runAutonomy === 'supervised' ? 'selected' : ''}>С подтверждением (всем)</option>`, `Переключить режим доступа для всех ролей`)}
+          ${[[isActivelyRunning,'pause','Пауза'],[isPaused,'resume','Продолжить'],
+            [r.status === 'running','wrapup','Итог'],[!isTerminal,'stop','Стоп']]
+            .filter(([enabled]) => enabled).map(([,op,label]) =>
+              `<button class="btn btn-sm" data-action="run-ctrl" data-op="${op}" aria-label="${label}" title="${label}${op === 'wrapup' ? ' — остановить второстепенных агентов и запросить финальный отчёт' : ''}">${icon(op)} ${label}</button>`).join('')}
+      </div>`;
+}
 
+function renderRunKPIs(r) {
+  return `<div class="run-kpis">
+        <span>${icon('clock')} <strong id="run-elapsed-timer">${escapeHTML(formatDuration(computeRunElapsedMs(r)))}</strong></span>
+        <span><strong>${Number(r.metrics?.total_turns || 0)}</strong> ходов</span>
+        <span ${state.roomMetrics?"":"hidden"}><strong>${Number(r.metrics?.total_tool_calls || 0)}</strong> вызовов</span>
+        <span ${state.roomMetrics?"":"hidden"}><strong>${Number(r.metrics?.total_tokens || 0).toLocaleString('ru-RU')}</strong> токенов</span>
+      </div>`;
+}
+
+function roleSummary(selectedAgentSnap) {
+  return `<small>${escapeHTML(selectedAgentSnap.persona_id)} · ${Number(selectedAgentSnap.turns_completed || 0)} ходов · ${Number(selectedAgentSnap.tool_calls || 0)} вызовов</small>`;
+}
+
+function renderArtifacts(r) {
   const artifactsListHTML = state.runArtifacts.map(a => `
     <button class="artifact-chip" aria-pressed="${a.name === state.selectedArtifactName}" data-action="select-artifact"
       title="${escapeHTML(a.summary || '')}" data-name="${escapeHTML(a.name)}">§
@@ -899,7 +1043,24 @@ function renderTeamRoomView() {
     `;
   }
 
-  const runAutonomy = normalizeAutonomyUI(r.autonomy || 'workspace-auto');
+  return `<section class="artifacts-pane">
+        <div class="artifacts-hdr"><div class="artifacts-tabs">${artifactsListHTML}</div>
+          <button data-action="close-artifacts" aria-label="Закрыть артефакты" title="Закрыть артефакты">${icon('close')}</button></div>
+        ${viewerHTML}</section>`;
+}
+
+function renderTeamRoomView() {
+  const r = state.activeRun;
+  const teamDef = state.catalog.teams.find((t) => t.id === r.team_id);
+
+  const agentsMap = r.agents || {};
+  const memberIds = [...new Set([
+    ...(teamDef?.members || []).map(m => m.id),
+    ...Object.keys(agentsMap)
+  ])];
+
+  const isActivelyRunning = isActivelyExecutingRunStatus(r.status);
+
   const selectedAgentSnap = agentsMap[state.runAgentFilter] ||
     teamDef?.members?.find(member => member.id === state.runAgentFilter);
 
@@ -918,27 +1079,13 @@ function renderTeamRoomView() {
         <small class="sheet-id">${sessionCode('runs',r.id)}</small>${indicator(r.status)}
         <strong title="${escapeHTML(r.team_name || r.team_id)}">${escapeHTML(r.team_name || r.team_id)}</strong>
       </div>
-      <div class="run-actions">
-          ${picker(`id="live-run-autonomy" class="select-sm" aria-label="Доступ команды" title="Переключить режим доступа для всех ролей"`, `${runAutonomy === 'mixed' ? `<option value="mixed" selected disabled>По ролям (смешанный)</option>` : ''}
-            <option value="full-auto" ${runAutonomy === 'full-auto' ? 'selected' : ''}>Полный доступ (всем)</option>
-            <option value="workspace-auto" ${runAutonomy === 'workspace-auto' ? 'selected' : ''}>Рабочая папка (всем)</option>
-            <option value="supervised" ${runAutonomy === 'supervised' ? 'selected' : ''}>С подтверждением (всем)</option>`, `Переключить режим доступа для всех ролей`)}
-          ${[[isActivelyRunning,'pause','Пауза'],[isPaused,'resume','Продолжить'],
-            [r.status === 'running','wrapup','Итог'],[!isTerminal,'stop','Стоп']]
-            .filter(([enabled]) => enabled).map(([,op,label]) =>
-              `<button class="btn btn-sm" data-action="run-ctrl" data-op="${op}" aria-label="${label}" title="${label}${op === 'wrapup' ? ' — остановить второстепенных агентов и запросить финальный отчёт' : ''}">${icon(op)} ${label}</button>`).join('')}
-      </div>
+      ${renderRunActions(r)}
     </div>
     <div class="row">
       <div class="switch">${modes.map(([key,glyph,label]) =>
         `<button data-action="mode" data-mode="${key}" aria-pressed="${mode === key}">${icon(glyph)} ${label}</button>`).join('')}</div>
       <div class="row"><button data-action="room-metrics" aria-pressed="${!!state.roomMetrics}">Σ Метрики</button>
-      <div class="run-kpis">
-        <span>${icon('clock')} <strong id="run-elapsed-timer">${escapeHTML(formatDuration(computeRunElapsedMs(r)))}</strong></span>
-        <span><strong>${Number(r.metrics?.total_turns || 0)}</strong> ходов</span>
-        <span ${state.roomMetrics?"":"hidden"}><strong>${Number(r.metrics?.total_tool_calls || 0)}</strong> вызовов</span>
-        <span ${state.roomMetrics?"":"hidden"}><strong>${Number(r.metrics?.total_tokens || 0).toLocaleString('ru-RU')}</strong> токенов</span>
-      </div></div>
+      ${renderRunKPIs(r)}</div>
     </div>
     ${workspacePaths(r)}
     </header>
@@ -952,12 +1099,9 @@ function renderTeamRoomView() {
       </button>
     </div>
         ${graph(r,teamDef,state.runEvents,id)}
-        ${mode==='split' && selectedAgentSnap ? `<h4>Журнал передач</h4><div class="team-history">${renderRunFeed(r,state.runEvents,'all')}</div>`:''}
+        ${mode==='split' && selectedAgentSnap ? `<h4>Журнал передач</h4><div class="team-history"></div>`:''}
       </div>` : ''}
-      ${mode === 'artifacts' ? `<section class="artifacts-pane">
-        <div class="artifacts-hdr"><div class="artifacts-tabs">${artifactsListHTML}</div>
-          <button data-action="close-artifacts" aria-label="Закрыть артефакты" title="Закрыть артефакты">${icon('close')}</button></div>
-        ${viewerHTML}</section>` : ''}
+      ${mode === 'artifacts' ? renderArtifacts(r) : ''}
       ${mode==='split'?splitter('side'):mode==='artifacts'?splitter('art'):''}
       ${mode !== 'graph' ? `<div class="feed-pane">
         <div class="feed-filter-banner">
@@ -969,10 +1113,10 @@ function renderTeamRoomView() {
           </div>`}
         </div>
         ${state.configure && selectedAgentSnap ? `<form id="configure" class="feed-stream">
-          <small>${escapeHTML(selectedAgentSnap.persona_id)} · ${Number(selectedAgentSnap.turns_completed || 0)} ходов · ${Number(selectedAgentSnap.tool_calls || 0)} вызовов</small>
+          ${roleSummary(selectedAgentSnap)}
           ${roleMetrics(r,state.runEvents,id)}
           ${roleCard({...selectedAgentSnap,agent_id:id})}<button class="btn btn-primary">Применить</button></form>`
-          : `<div id="run-feed-stream" class="feed-stream">${renderRunFeed(r,state.runEvents,id)}</div>`}
+          : `<div id="run-feed-stream" class="feed-stream"></div>`}
         ${state.configure && selectedAgentSnap ? '' : renderRunComposer(r,memberIds,isActivelyRunning)}
       </div>` : ''}
     </div>`;
@@ -1642,7 +1786,7 @@ function bindDelegatedEvents() {
       const path = '/api/runs/' + encodeURIComponent(runId);
       try {
         await api(path+'/members/'+encodeURIComponent(id), {method:'POST',body:overrides(form)[id]});
-        const latest = await api(path);
+        const latest = await api(path+'?events=0');
         if (state.activeRunId === runId) {
           state.activeRun = latest;
           if (state.runAgentFilter !== id || state.tab !== 'runs' || state.creatingRun) return;
@@ -1734,7 +1878,7 @@ function bindDelegatedEvents() {
         clear();
         if (state.activeRunId !== runId) return;
         if (!wasActive) {
-          const latest = await api(`/api/runs/${encodeURIComponent(state.activeRun.id)}`);
+          const latest = await api(`/api/runs/${encodeURIComponent(state.activeRun.id)}?events=0`);
           if (state.activeRun && state.activeRun.id === latest.id) {
             state.activeRun = latest;
             state.runArtifacts = latest.artifacts || [];
