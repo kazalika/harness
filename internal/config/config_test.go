@@ -58,10 +58,10 @@ binaries:
 	if got := ws.EffectiveProfileSet(""); got != "hybrid-agy-codex" {
 		t.Fatalf("expected overridden profile set hybrid-agy-codex, got %s", got)
 	}
-	if got := ws.BinaryPath("agy"); got != "/opt/bin/agy" {
+	if got := ws.BinaryPath("agy"); got != filepath.FromSlash("/opt/bin/agy") {
 		t.Fatalf("expected /opt/bin/agy, got %s", got)
 	}
-	if got := ws.BinaryPath("codex"); got != "/opt/bin/codex" {
+	if got := ws.BinaryPath("codex"); got != filepath.FromSlash("/opt/bin/codex") {
 		t.Fatalf("expected /opt/bin/codex, got %s", got)
 	}
 

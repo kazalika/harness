@@ -82,6 +82,11 @@ func TestJournalPreservesCorruption(t *testing.T) {
 func TestJournalRescanAfterUncertainAppend(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "events.jsonl")
 	j := newEventJournal(path, "run", "r", nil)
+	t.Cleanup(func() {
+		if err := j.retire(); err != nil {
+			t.Error(err)
+		}
+	})
 	_, live, cancel, err := j.subscribe(0)
 	if err != nil {
 		t.Fatal(err)

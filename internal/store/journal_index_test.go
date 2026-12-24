@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -18,6 +19,11 @@ func TestJournalIndexReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	j := newEventJournal(path, "run", "r", nil)
+	t.Cleanup(func() {
+		if err := j.retire(); err != nil {
+			t.Error(err)
+		}
+	})
 	if ev, err := j.append("last", "", nil); err != nil || ev.Seq != 1025 {
 		t.Fatalf("%d %v", ev.Seq, err)
 	}
@@ -47,6 +53,16 @@ func TestJournalIndexReplay(t *testing.T) {
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, []byte("{\"seq\":9999}\n"+buf.String()), 0600); err != nil {
 		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		// Windows requires closing the writer before replacement. Keep the cached
+		// index intact so readAfter still has to detect the new file.
+		j.mu.Lock()
+		err := j.closeWriterLocked()
+		j.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		t.Fatal(err)

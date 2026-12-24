@@ -3,6 +3,7 @@ package templates
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -44,8 +45,13 @@ func TestBootstrapHomeAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat harness.yaml: %v", err)
 	}
-	if got := yamlInfo.Mode().Perm(); got != 0o644 {
-		t.Fatalf("expected 0644 on harness.yaml, got %04o", got)
+	wantMode := os.FileMode(0o644)
+	if runtime.GOOS == "windows" {
+		// Windows reports the read-only attribute rather than POSIX access bits.
+		wantMode = 0o666
+	}
+	if got := yamlInfo.Mode().Perm(); got != wantMode {
+		t.Fatalf("expected %04o on harness.yaml, got %04o", wantMode, got)
 	}
 
 	// Validate bootstrapped workspace passes full config validation

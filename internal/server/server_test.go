@@ -1542,7 +1542,17 @@ func TestHTTPMemberOverridesOnStartPromoteAndLiveUpdateRunMember(t *testing.T) {
 
 func TestFilePeek(t *testing.T) {
 	env := setupTestServer(t, nil)
-	parent := t.TempDir()
+	// Match the canonical grants stored by engine.normalizeContext. On Windows
+	// the temporary directory may contain a short (8.3) path component.
+	canonicalTempDir := func() string {
+		t.Helper()
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	parent := canonicalTempDir()
 	root := filepath.Join(parent, "repo")
 	for _, dir := range []string{"src", ".git", "config"} {
 		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
@@ -1564,7 +1574,7 @@ func TestFilePeek(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	extra := t.TempDir()
+	extra := canonicalTempDir()
 	focus := filepath.Join(parent, "spec.md")
 	for _, p := range []string{focus, filepath.Join(extra, "doc"), filepath.Join(extra, ".envdev")} {
 		if err := os.WriteFile(p, []byte("ok"), 0600); err != nil {
@@ -1589,6 +1599,11 @@ func TestFilePeek(t *testing.T) {
 		t.Fatal(err)
 	}
 	chat, run := "chat_id="+c.ID, "run_id="+r.ID
+	dirStatus := http.StatusBadRequest
+	if runtime.GOOS == "windows" {
+		// openCanonical rejects directories before the handler can stat them.
+		dirStatus = http.StatusForbidden
+	}
 	cases := []struct {
 		scope, path string
 		want        int
@@ -1597,7 +1612,7 @@ func TestFilePeek(t *testing.T) {
 		{chat, "src/a.go", 200}, {chat, filepath.Join(root, "src/a.go"), 200},
 		{chat, "../outside", 403}, {chat, filepath.Join(parent, "outside"), 403},
 		{chat, ".env", 403}, {chat, "config/.env.local", 403}, {chat, ".git/config", 403}, {chat, "local.yaml", 403}, {chat, "x.PEM", 403},
-		{chat, "src", 400}, {chat, "binary", 415}, {chat, "large", 200}, {chat, "", 400}, {"", "src/a.go", 400}, {chat + "&" + run, "src/a.go", 400}, {"chat_id=missing", "src/a.go", 404}, {chat, "missing", 404}, {chat, "unauthorized", 401},
+		{chat, "src", dirStatus}, {chat, "binary", 415}, {chat, "large", 200}, {chat, "", 400}, {"", "src/a.go", 400}, {chat + "&" + run, "src/a.go", 400}, {"chat_id=missing", "src/a.go", 404}, {chat, "missing", 404}, {chat, "unauthorized", 401},
 	}
 	if symlinksOK {
 		cases = append(cases,
@@ -1701,8 +1716,12 @@ func TestDrainRejectsMessagesAndForceCancels(t *testing.T) {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(filepath.Join(env.st.StateDir(), "session.token"))
-	if err != nil || info.Mode().Perm() != 0600 {
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 		t.Fatal(info, err)
+	}
+	// FileMode on Windows does not represent the file's ACL.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		t.Fatalf("session.token permissions: %04o", info.Mode().Perm())
 	}
 }
 

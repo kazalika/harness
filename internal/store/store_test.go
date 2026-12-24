@@ -17,6 +17,12 @@ func TestChatAndRunEventJournalsAndPubSub(t *testing.T) {
 		t.Fatalf("New store: %v", err)
 	}
 
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
 	tok, err := st.EnsureAuthToken()
 	if err != nil || len(tok) < 32 {
 		t.Fatalf("EnsureAuthToken failed: tok=%q err=%v", tok, err)
@@ -90,6 +96,11 @@ func TestChatAndRunEventJournalsAndPubSub(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := st2.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	ev7, err := st2.AppendChatEvent(chat.ID, "resumed", "system", nil)
 	if err != nil {
 		t.Fatalf("AppendChatEvent after crash recovery: %v", err)
