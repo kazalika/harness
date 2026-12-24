@@ -41,6 +41,8 @@ func content(t *testing.T, p string) string {
 }
 func TestRoundTrip(t *testing.T) {
 	source, dest := starter(t), starter(t)
+	const notes = "version: 1\nmodels: [{backend: agy, model_id: test, role_tags: [ui]}]\n"
+	put(t, filepath.Join(source, "model_notes.yaml"), notes)
 	const script = "skills/harness-meta/scripts/run"
 	put(t, filepath.Join(source, script), "if not auth_token:\n    proc.terminate()\n")
 	for _, name := range []string{"state/key", "local.env", "local.yaml", "skills/harness-meta/.git/config", "skills/harness-meta/.env.test", "skills/harness-meta/key.token"} {
@@ -57,6 +59,16 @@ func TestRoundTrip(t *testing.T) {
 	cfg := filepath.Join(dest, "harness.yaml")
 	put(t, cfg, "# keep\n"+content(t, cfg))
 	check(t, Import(dest, file, "", false))
+	notesPath := filepath.Join(dest, "model_notes.yaml")
+	if content(t, notesPath) != notes {
+		t.Fatal("missing model notes")
+	}
+	const localNotes = "version: 1\nmodels: [{backend: codex, model_id: local}]\n"
+	put(t, notesPath, localNotes)
+	check(t, Import(dest, file, "", false))
+	if content(t, notesPath) != localNotes {
+		t.Fatal("local model notes overwritten without force")
+	}
 	if !strings.HasPrefix(content(t, cfg), "# keep") {
 		t.Fatal("config overwritten")
 	}
@@ -68,6 +80,9 @@ func TestRoundTrip(t *testing.T) {
 		}
 	}
 	check(t, Import(dest, file, fmt.Sprintf("%x", sha256.Sum256([]byte(before))), true))
+	if content(t, notesPath) != notes {
+		t.Fatal("model notes not replaced with force")
+	}
 	if content(t, cfg) != content(t, filepath.Join(source, "harness.yaml")) {
 		t.Fatal("force ignored")
 	}

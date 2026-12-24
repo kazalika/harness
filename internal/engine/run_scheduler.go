@@ -208,8 +208,18 @@ func (rt *runRuntime) stepDispatch(ctx context.Context) bool {
 			}
 		}
 
+		backendName := ""
+		if ag.resolved != nil {
+			backendName = ag.resolved.Backend
+		}
+		releaseBackend, ok := rt.engine.tryAcquireBackendTurn(backendName)
+		if !ok {
+			continue
+		}
+
 		turnCtx, finish, err := rt.engine.admit(ctx, "@"+id)
 		if err != nil {
+			releaseBackend()
 			rt.mu.Unlock()
 			return false
 		}
@@ -224,6 +234,7 @@ func (rt *runRuntime) stepDispatch(ctx context.Context) bool {
 		rt.turnWg.Add(1)
 		go func() {
 			defer finish()
+			defer releaseBackend()
 			rt.executeAgentTurn(turnCtx, ag, box, reserve)
 		}()
 	}
@@ -322,6 +333,7 @@ func (rt *runRuntime) checkQuotaBeforeTurn(ctx context.Context, role *config.Res
 	if err != nil || snap == nil {
 		return false
 	}
+	rt.engine.RecordQuota(ad.Name(), snap)
 	remPct := snap.MinRemainingPctForModel(role.Model)
 	_, _ = rt.engine.store.MutateRun(rt.runID, func(r *store.RunRecord) error {
 		r.Metrics.LastQuotaPct = &remPct

@@ -37,7 +37,7 @@ type testHarnessEnv struct {
 	baseURL   string
 }
 
-func setupTestServer(t *testing.T, defaultScript adapter.MockTurnFunc) *testHarnessEnv {
+func setupTestServer(t testing.TB, defaultScript adapter.MockTurnFunc) *testHarnessEnv {
 	t.Helper()
 	home := t.TempDir()
 	if _, err := templates.BootstrapHome(home, false); err != nil {

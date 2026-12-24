@@ -3,6 +3,7 @@ import { icon } from '../icons.js';
 import { escapeHTML, renderMarkdown } from '../markdown.js';
 import { state, formatAutonomyBadge, toolLabel, statusLabel, parsePayload, isTerminalRunStatus } from '../api.js';
 import { actions, renderPermissionCard } from './chat.js';
+import { mergeToolResult } from './tool_output.js';
 function time(ev) {
   const date = new Date(ev.timestamp);
   return isNaN(date) ? '' : `<time>${date.toTimeString().slice(0,5)}</time>`;
@@ -307,6 +308,7 @@ function renderAgentInternalLog(feed, run, events, agentId, resolvedPerms) {
           name: p.tool_name || 'tool',
           status: p.tool_status || 'running',
           args: p.tool_args,
+          result: mergeToolResult(null, p.tool_result),
         };
         t.tools.push(tool);
         tools.set(tool.id,tool);
@@ -315,7 +317,10 @@ function renderAgentInternalLog(feed, run, events, agentId, resolvedPerms) {
       case 'tool_call_update': {
         ensureTurn();
         const f = tools.get(p.tool_call_id);
-        if (f && p.tool_status) f.status = p.tool_status;
+        if (f) {
+          if (p.tool_status) f.status = p.tool_status;
+          if (p.tool_result) f.result = mergeToolResult(f.result, p.tool_result);
+        }
         break;
       }
       case 'permission_requested': {

@@ -300,12 +300,15 @@ func (rt *runRuntime) executeAgentTurn(runCtx context.Context, ag *agentRuntime,
 			return
 		}
 		_, _ = rt.engine.store.AppendRunEvent(rt.runID, "turn_cancelled_or_failed", ag.id, map[string]any{
+			"backend": role.Backend, "model": role.Model, "effort": role.Effort,
+			"duration_ms": res.DurationMs, "cancelled": turnCtx.Err() != nil || errors.Is(turnErr, context.Canceled),
 			"error": turnErr.Error(), "usage": res.Usage, "tool_calls_count": res.ToolCallsCount,
 		})
 		return
 	}
 
 	_, _ = rt.engine.store.AppendRunEvent(rt.runID, "turn_completed", ag.id, map[string]any{
+		"backend": role.Backend, "model": role.Model, "effort": role.Effort,
 		"stop_reason":      res.StopReason,
 		"tool_calls_count": res.ToolCallsCount,
 		"duration_ms":      res.DurationMs,

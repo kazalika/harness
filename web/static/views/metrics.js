@@ -72,6 +72,7 @@ function usageHistory(events, chat = false) {
       case 'turn_completed':
         finish(id, 'completed', parsePayload(ev));
         break;
+      case 'turn_cancelled':
       case 'turn_failed':
       case 'turn_cancelled_or_failed':
         finish(id, 'failed', parsePayload(ev));

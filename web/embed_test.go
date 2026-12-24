@@ -2,6 +2,7 @@ package web
 
 import (
 	"io/fs"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -32,7 +33,7 @@ func TestEmbeddedWebStaticAutonomousAndCSPCompliant(t *testing.T) {
 		content := string(data)
 
 		// Verify 100% offline autonomy: no external CDN or font URLs in HTML/CSS.
-		if name == "index.html" || name == "styles.css" {
+		if strings.HasSuffix(name, ".html") || strings.HasSuffix(name, ".css") {
 			if strings.Contains(content, "http://") || strings.Contains(content, "https://") {
 				t.Fatalf("%s must not reference external URLs for 100%% offline autonomy", name)
 			}
@@ -40,6 +41,14 @@ func TestEmbeddedWebStaticAutonomousAndCSPCompliant(t *testing.T) {
 
 		// Verify CSP script-src 'self' compliance: no inline event attributes.
 		for _, inlineHandler := range []string{"onclick=", "onload=", "onerror=", "onsubmit=", "onchange="} {
+			// Minified vendor JS assigns throwOnError and ConnectionError.
+			// Require an attribute boundary there, preserving stricter app checks.
+			if strings.HasPrefix(name, "vendor/") && strings.HasSuffix(name, ".js") {
+				if regexp.MustCompile(`(?i)\s` + inlineHandler).MatchString(content) {
+					t.Fatalf("%s contains inline handler %q", name, inlineHandler)
+				}
+				continue
+			}
 			if strings.Contains(strings.ToLower(content), inlineHandler) {
 				t.Fatalf("%s contains forbidden inline event handler %q (violates CSP script-src 'self')", name, inlineHandler)
 			}

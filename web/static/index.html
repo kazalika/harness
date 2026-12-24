@@ -6,6 +6,7 @@
   <title>Harness — Мультиагентная платформа</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <script src="/static/theme.js"></script>
+  <link rel="stylesheet" href="/static/vendor/katex/katex.min.css">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
@@ -17,6 +18,7 @@
     <button class="btn btn-primary" data-upgrade="github" hidden></button>
     <button class="btn" data-upgrade="disk">Плавный перезапуск с диска</button>
     <button class="btn" data-upgrade="force" title="Отменить текущие ходы" hidden>Перезапустить сразу</button>
+    <div id="cli-providers"></div>
   </section>
   <div id="app-shell" class="app-shell">
     <header class="registration">
@@ -26,6 +28,7 @@
         <button class="top-tab" data-nav="runs"><small>02</small> Схема команды</button>
         <button class="top-tab" data-nav="library"><small>03</small> Библиотека</button>
         <button data-action="new-run" data-nav="launch"><small>04</small> Запуск</button>
+        <button class="top-tab" data-nav="insights"><small>05</small> Аналитика</button>
       </nav>
       <button class="quotas" data-action="quotas" aria-label="Квоты подписок" aria-expanded="false"></button>
       <button data-action="palette" title="Палитра команд (Ctrl + K)">⌘K</button>

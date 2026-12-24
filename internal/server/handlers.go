@@ -177,6 +177,9 @@ func (s *Server) getQuotaSnapshots(
 			defer qWG.Done()
 			name := strings.ToLower(ad.Name())
 			snap, err := ad.QueryQuota(qCtx)
+			if err == nil && snap != nil {
+				s.eng.RecordQuota(name, snap)
+			}
 			qMu.Lock()
 			defer qMu.Unlock()
 			if err == nil && snap != nil {
@@ -597,9 +600,11 @@ func validateDraftInTempWorkspace(srcHome, kind, id, content string) ([]config.V
 // ChatDetailResponse embeds store.ChatRecord and appends live active status + event history.
 type ChatDetailResponse struct {
 	store.ChatRecord
-	Active  bool          `json:"active"`
-	Events  []store.Event `json:"events"`
-	LastSeq int64         `json:"last_seq"`
+	ActiveMessageID string                    `json:"active_message_id"`
+	QueuedMessages  []store.QueuedChatMessage `json:"queued_messages"`
+	Active          bool                      `json:"active"`
+	Events          []store.Event             `json:"events"`
+	LastSeq         int64                     `json:"last_seq"`
 }
 
 func (s *Server) handleListChats(w http.ResponseWriter, _ *http.Request) {
@@ -610,6 +615,10 @@ func (s *Server) handleListChats(w http.ResponseWriter, _ *http.Request) {
 	}
 	if chats == nil {
 		chats = []store.ChatRecord{}
+	}
+	for i := range chats {
+		chats[i].QueuedMessages = nil
+		chats[i].RecentMessageIDs = nil
 	}
 	writeJSON(w, http.StatusOK, chats)
 }
@@ -655,22 +664,20 @@ func (s *Server) handleCreateChat(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetChat(w http.ResponseWriter, r *http.Request) {
 	chatID := r.PathValue("id")
-	chat, err := s.eng.Store().GetChat(chatID)
+	chat, events, activeID, err := s.eng.ChatSnapshot(chatID)
 	if err != nil {
 		writeJSONError(w, mapStoreError(err), err.Error())
 		return
 	}
-	events, err := s.eng.Store().ReadChatEvents(chatID, 0)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
+	chat.RecentMessageIDs = nil
 	events, lastSeq := compactEvents(events)
 	writeJSON(w, http.StatusOK, ChatDetailResponse{
-		ChatRecord: *chat,
-		Active:     s.isChatActive(chatID),
-		Events:     events,
-		LastSeq:    lastSeq,
+		ChatRecord:      *chat,
+		Active:          activeID != "",
+		ActiveMessageID: activeID,
+		QueuedMessages:  append([]store.QueuedChatMessage{}, chat.QueuedMessages...),
+		Events:          events,
+		LastSeq:         lastSeq,
 	})
 }
 
@@ -680,59 +687,11 @@ func (s *Server) handleDeleteChat(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, mapStoreError(err), err.Error())
 		return
 	}
-	_ = s.eng.CancelChatTurn(r.Context(), chatID)
-	if err := s.eng.Store().DeleteChat(chatID); err != nil {
+	if err := s.eng.DeleteChat(chatID); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "id": chatID})
-}
-
-func (s *Server) handleSendChatMessage(w http.ResponseWriter, r *http.Request) {
-	chatID := r.PathValue("id")
-	if _, err := s.eng.Store().GetChat(chatID); err != nil {
-		writeJSONError(w, mapStoreError(err), err.Error())
-		return
-	}
-	var req struct {
-		Text    string `json:"text"`
-		Message string `json:"message"`
-	}
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	text := strings.TrimSpace(req.Text)
-	if text == "" {
-		text = strings.TrimSpace(req.Message)
-	}
-	if text == "" {
-		writeJSONError(w, http.StatusBadRequest, "text must not be empty")
-		return
-	}
-
-	turnCtx, finish, err := s.eng.ReserveChat(s.bgCtx, chatID)
-	if err != nil {
-		writeJSONError(w, 503, err.Error())
-		return
-	}
-	s.markChatActive(chatID, 1)
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		defer s.markChatActive(chatID, -1)
-		defer finish()
-		res, err := s.eng.SendChatMessage(turnCtx, chatID, text)
-		// If SendChatMessage failed before PromptTurn emitted turn_failed, emit turn_failed so SSE subscribers see it.
-		if err != nil && res == nil {
-			_, _ = s.eng.Store().AppendChatEvent(chatID, "turn_failed", "assistant", map[string]string{"error": err.Error()})
-		}
-	}()
-
-	writeJSON(w, http.StatusAccepted, map[string]string{
-		"status":  "accepted",
-		"chat_id": chatID,
-	})
 }
 
 func (s *Server) handleSwitchChatModel(w http.ResponseWriter, r *http.Request) {
@@ -774,7 +733,7 @@ func (s *Server) handleCancelChatTurn(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, mapStoreError(err), err.Error())
 		return
 	}
-	if err := s.eng.CancelChatTurn(r.Context(), chatID); err != nil {
+	if err := s.eng.CancelChatMessage(chatID, r.URL.Query().Get("message_id")); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}

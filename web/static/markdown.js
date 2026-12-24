@@ -1,4 +1,4 @@
-// Strict XSS-safe Markdown & HTML escaping utilities (100% offline, zero dependencies).
+// Strict XSS-safe Markdown & HTML escaping utilities (100% offline, progressive local rendering).
 // Security invariant: every single byte of untrusted model/artifact text is passed through
 // escapeHTML(&, <, >, ", ') BEFORE any structural formatting tags are constructed.
 
@@ -15,6 +15,16 @@ export function escapeHTML(str) {
 }
 
 const FILE_ENTITIES = Object.fromEntries(Object.entries(HTML_ESCAPES).map(([ch, entity]) => [entity, ch]));
+
+function mathSlot(tex, display, fenced = false) {
+  const safe = escapeHTML(tex);
+  if (tex.length > 8192 || new TextEncoder().encode(tex).length > 8192) {
+    if (fenced) return '';
+    return display ? literalFence(safe) : safe;
+  }
+  const tag = display ? 'div' : 'span';
+  return `<${tag} class="md-math-${display ? 'block' : 'inline'}" data-md-pending="katex" data-tex="${safe}">${safe}</${tag}>`;
+}
 
 function formatInlineSafe(rawLine) {
   const codeTokens = [];
@@ -51,7 +61,14 @@ function formatInlineSafe(rawLine) {
     }
     codeTokens.push(`<code class="md-inline">${escaped}</code>`);
     return '\u0000ICODE' + (codeTokens.length - 1) + '\u0000';
-  });
+  }).replace(/(?<![\p{L}\d_\\/$:])\$(?![\s$`/\d])([^$\0`\n]+?)(?<![\s\\])\$(?![\w$/])/gu,
+    (match, tex) => {
+      // Keep shell variables, paths and prose literal.
+      if (/^(?:[A-Z_][A-Z_0-9]+(?:\b|\/)|[A-Za-z_]\w*\/\w{2,})/.test(tex) || /(?:\.\/|:\/|\/\w+\/)/.test(tex) ||
+          !/^(?:[\p{L}]|.*[\\^_+=*<>/-].*)$/u.test(tex)) return match;
+      codeTokens.push(mathSlot(tex, false));
+      return '\u0000ICODE' + (codeTokens.length - 1) + '\u0000';
+    });
 
   let safe = escapeHTML(tokenized);
   safe = safe.replace(/\[([^\]\n]*)\]\((file:\/\/\/[^\s)\0]+)\)|(?<![\w/:])(file:\/\/\/[^\s)\]\0]+)/g,
@@ -161,6 +178,21 @@ function renderMarkdownSegment(text) {
       continue;
     }
 
+    if (trimmed.startsWith('$$')) {
+      let end = i;
+      if (trimmed.length < 4 || !trimmed.endsWith('$$')) {
+        end++;
+        while (end < lines.length && !lines[end].trimEnd().endsWith('$$')) end++;
+      }
+      if (end < lines.length) {
+        flushPara();
+        closeLists();
+        out.push(mathSlot(lines.slice(i, end + 1).join('\n').trim().slice(2, -2).trim(), true));
+        i = end;
+        continue;
+      }
+    }
+
     if (trimmed.includes('|') && lines[i + 1]?.includes('-')) {
       const columns = tableColumns(lines[i + 1]);
       const header = columns && tableCells(trimmed);
@@ -250,20 +282,26 @@ function renderMarkdownSegment(text) {
   return out.join('\n');
 }
 
-// Private allowlist of local renderers. Values receive escaped text only.
-const fenceRenderers = new Map();
 const literalFence = code => `<pre><code>${code}</code></pre>`;
+const displayMath = raw => mathSlot(raw, true, true);
+const fenceRenderers = new Map([
+  ['math', displayMath], ['latex', displayMath],
+  ['mermaid', () => '<div class="md-mermaid-stage" data-md-pending="mermaid" hidden></div>'],
+]);
 
-// Keep partial fences literal during streaming. Only complete blocks can
-// ever be candidates for specialized offline rendering.
 function renderFence(language, lines, streaming) {
   const label = escapeHTML(language || 'code') + (streaming ? ' · поток…' : '');
-  const render = streaming ? literalFence : fenceRenderers.get(language) ?? literalFence;
-  const code = escapeHTML(lines.join('\n'));
-  return '<div class="md-codeblock"><div class="md-code-header">' +
+  const lang = language.toLowerCase();
+  const render = !streaming && fenceRenderers.get(lang);
+  const diagram = render && lang === 'mermaid';
+  const raw = lines.join('\n');
+  const fold = !streaming && lines.length > 30;
+  return `<div class="md-codeblock${diagram ? ' md-mermaid' : ''}${fold ? ' md-folded' : ''}"><div class="md-code-header">` +
     `<span class="md-code-lang">${label}</span>` +
-    '<button type="button" class="btn-ghost btn-xs" data-action="copy-code">Копировать</button>' +
-    `</div>${render(code)}</div>`;
+    (diagram ? '<button type="button" class="btn-ghost btn-xs" data-action="md-view" disabled>Схема / Код</button>' : '') +
+    (fold ? `<button type="button" class="btn-ghost btn-xs" data-action="md-fold" aria-expanded="false" data-lines="${lines.length}">Развернуть (${lines.length} строк)</button>` : '') +
+    '<button type="button" class="btn-ghost btn-xs" data-action="copy-code">Копировать</button></div>' +
+    literalFence(escapeHTML(raw)) + (render ? render(raw) : '') + '</div>';
 }
 
 export function renderMarkdown(rawInput) {
@@ -302,7 +340,7 @@ export function renderMarkdown(rawInput) {
       mdLines.push(line);
     } else {
       const closeTrim = line.trim();
-      if (closeTrim.startsWith(fenceMarker[0].repeat(fenceMarker.length)) && /^[`~]+$/.test(closeTrim)) {
+      if (closeTrim.startsWith(fenceMarker[0].repeat(fenceMarker.length)) && [...closeTrim].every(c => c === fenceMarker[0])) {
         htmlParts.push(renderFence(fenceLang, codeLines, false));
         inFence = false;
         codeLines = [];

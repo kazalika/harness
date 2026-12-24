@@ -60,13 +60,9 @@ type Server struct {
 
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
-	wg       sync.WaitGroup
 
 	sessionsMu sync.RWMutex
 	sessions   map[string]time.Time
-
-	activeChatsMu sync.Mutex
-	activeChats   map[string]int
 
 	quotaMu    sync.Mutex
 	quotaCache quotaCacheState
@@ -136,7 +132,6 @@ func New(opts Options) (*Server, error) {
 		bgCtx:             bgCtx,
 		bgCancel:          bgCancel,
 		sessions:          make(map[string]time.Time),
-		activeChats:       make(map[string]int),
 	}
 	if port > 0 {
 		s.actualPort.Store(int32(port))
@@ -278,7 +273,7 @@ func (s *Server) ListenAndServe() error {
 	return s.Serve(ln)
 }
 
-// Shutdown cancels background SSE/chat contexts, closes the HTTP server, and waits for in-flight async chat goroutines.
+// Shutdown closes HTTP and SSE connections. Engine.Close joins the chat executors.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.bgCancel()
 	if s.ipv6Ln != nil {
@@ -290,15 +285,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		log.Print("HTTP shutdown timed out, closing remaining connections")
 		err = s.httpSrv.Close()
-	}
-	done := make(chan struct{})
-	go func() {
-		s.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-ctx.Done():
 	}
 	return err
 }
@@ -361,6 +347,19 @@ func (s *Server) buildRoutes() http.Handler {
 	// Global SSE stream
 	apiMux.HandleFunc("GET /api/events", s.handleGlobalEventsSSE)
 
+	// Track 1: Chat Queue
+	apiMux.HandleFunc("DELETE /api/chats/{id}/queue/{msgID}", s.handleEditChatQueue)
+	apiMux.HandleFunc("POST /api/chats/{id}/queue/{msgID}/promote", s.handleEditChatQueue)
+
+	// Track 2: In-Harness CLI inspection & upgrades
+	apiMux.HandleFunc("GET /api/system/cli", s.handleListCLIs)
+	apiMux.HandleFunc("POST /api/system/cli/{backend}/update", s.handleUpdateCLI)
+
+	// Track 3: analytics and model notes.
+	apiMux.HandleFunc("GET /api/stats", s.handleStats)
+	apiMux.HandleFunc("GET /api/models/insights", s.handleInsights)
+	apiMux.HandleFunc("PUT /api/models/notes", s.handleModelNote)
+
 	rootMux.Handle("/api/", s.withAPISecurity(s.guardDrain(apiMux)))
 
 	// 4. Embedded static assets & SPA root.
@@ -393,21 +392,4 @@ func (s *Server) handleUIRoot(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(s.indexHTML)
-}
-
-func (s *Server) markChatActive(chatID string, delta int) {
-	s.activeChatsMu.Lock()
-	defer s.activeChatsMu.Unlock()
-	next := s.activeChats[chatID] + delta
-	if next <= 0 {
-		delete(s.activeChats, chatID)
-	} else {
-		s.activeChats[chatID] = next
-	}
-}
-
-func (s *Server) isChatActive(chatID string) bool {
-	s.activeChatsMu.Lock()
-	defer s.activeChatsMu.Unlock()
-	return s.activeChats[chatID] > 0
 }

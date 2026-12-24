@@ -236,6 +236,11 @@ func (w *Workspace) Reload() error {
 		return err
 	}
 
+	notes, err := readModelNotes(w.HomeDir)
+	if err != nil {
+		return err
+	}
+	w.notes = notes
 	w.Harness = harnessCfg
 	w.Local = localCfg
 	w.Env = envMap

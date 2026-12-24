@@ -21,12 +21,9 @@ type drainState struct {
 
 type turnTicket struct{ cancel context.CancelFunc }
 
-type reservedChat struct{}
-
-// ReserveChat admits the request before the HTTP handler acknowledges it.
+// ReserveChat reserves a drain ticket for a chat operation.
 func (e *Engine) ReserveChat(ctx context.Context, id string) (context.Context, func(), error) {
-	ctx, finish, err := e.admit(ctx, id)
-	return context.WithValue(ctx, reservedChat{}, id), finish, err
+	return e.admit(ctx, id)
 }
 
 func (e *Engine) admit(ctx context.Context, name string) (context.Context, func(), error) {
@@ -134,6 +131,19 @@ func (e *Engine) AutoResumeAfterUpgrade(ctx context.Context) error {
 		return err
 	}
 	var failures []error
+	chats, listErr := e.store.ListChats()
+	if listErr != nil {
+		failures = append(failures, listErr)
+	}
+	for _, chat := range chats {
+		if len(chat.QueuedMessages) == 0 {
+			continue
+		}
+		rt := e.getOrCreateChatRuntime(chat.ID)
+		rt.queueMu.Lock()
+		e.startChatExecutor(chat.ID, rt, false)
+		rt.queueMu.Unlock()
+	}
 	for _, r := range runs {
 		if r.AutoResumeOnBoot && r.Status == store.RunStatusPausedInterrupted {
 			if _, err := e.ResumeRun(ctx, r.ID, ""); err != nil {

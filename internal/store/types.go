@@ -77,6 +77,13 @@ type ChatRecord struct {
 	TurnCount           int      `json:"turn_count"`
 	TotalToolCalls      int      `json:"total_tool_calls"`
 	PromotedRunIDs      []string `json:"promoted_run_ids,omitempty"`
+
+	// Track 1: Chat Queue
+	QueuedMessages   []QueuedChatMessage `json:"queued_messages,omitempty"`
+	RecentMessageIDs []string            `json:"recent_message_ids,omitempty"`
+
+	// Track 3: Chat Usage
+	Usage AgentUsage `json:"usage,omitempty"`
 }
 
 // AgentStateSnapshot persists per-agent runtime state in run.json for hibernation and crash recovery.
@@ -186,3 +193,12 @@ type Artifact struct {
 	ArtifactMeta
 	Content string `json:"content"`
 }
+
+// QueuedChatMessage is a pending human prompt, never a team notification.
+type QueuedChatMessage struct {
+	MessageID string    `json:"message_id"`
+	Text      string    `json:"text"`
+	QueuedAt  time.Time `json:"queued_at"`
+}
+
+func (m QueuedChatMessage) ValidateID() error { return validateRecordID(m.MessageID) }

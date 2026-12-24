@@ -21,6 +21,7 @@ var safeRecordIDRegex = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 // Store manages all local machine runtime state under $HARNESS_HOME/state/.
 type Store struct {
+	stats           statsIndex
 	stateDir        string
 	observeMetadata func(MetadataChange)
 	chatCache       metadataCache[ChatRecord]
@@ -145,6 +146,7 @@ func (s *Store) lockRecord(key string) func() {
 }
 
 func (s *Store) publishGlobal(ev Event) {
+	s.observeTurn(ev)
 	s.globalSubsMu.Lock()
 	defer s.globalSubsMu.Unlock()
 	for _, ch := range s.globalSubs {
@@ -177,6 +179,20 @@ func (s *Store) SubscribeAll() (<-chan Event, func()) {
 		})
 	}
 	return ch, cancel
+}
+
+// PublishGlobalEvent broadcasts an ephemeral system-level event to all global SSE subscribers.
+func (s *Store) PublishGlobalEvent(eventType string, payload any) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		raw = []byte("{}")
+	}
+	s.publishGlobal(Event{
+		Scope:     "system",
+		Type:      eventType,
+		Timestamp: time.Now().UTC(),
+		Payload:   raw,
+	})
 }
 
 // --- Single Chat Storage ---
@@ -344,6 +360,7 @@ func (s *Store) DeleteChat(chatID string) error {
 	s.mu.Unlock()
 	if err == nil {
 		s.notifyMetadata("chat", chatID, true)
+		s.stats.invalidate()
 	}
 	return err
 }
@@ -594,6 +611,7 @@ func (s *Store) DeleteRun(runID string) error {
 	s.mu.Unlock()
 	if err == nil {
 		s.notifyMetadata("run", runID, true)
+		s.stats.invalidate()
 	}
 	return err
 }
@@ -660,6 +678,8 @@ func copyChat(r ChatRecord, copyStrings func([]string) []string) ChatRecord {
 	r.FocusFiles = copyStrings(r.FocusFiles)
 	r.Skills = copyStrings(r.Skills)
 	r.PromotedRunIDs = copyStrings(r.PromotedRunIDs)
+	r.QueuedMessages = slices.Clone(r.QueuedMessages)
+	r.RecentMessageIDs = copyStrings(r.RecentMessageIDs)
 	return r
 }
 

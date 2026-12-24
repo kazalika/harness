@@ -710,7 +710,7 @@ ANTI_SLOP_EVAL_JS = r"""
     'meta_delete_entity',
   ];
   const leakedTokens = [];
-  const candidates = document.querySelectorAll('.badge, .pill, .status, .feed-route, .nav-item, svg text, .tool-pill summary, .curator-run-card, .curator-update-row, [class*="tag"], [class*="badge"], [class*="node"]');
+  const candidates = document.querySelectorAll('.badge, .pill, .status, .feed-route, .nav-item, svg text, .tool-pill-name, .curator-run-card, .curator-update-row, [class*="tag"], [class*="badge"], [class*="node"]');
   for (const el of candidates) {
     if (!vis(el)) continue;
     const txt = (el.innerText || '').trim();
@@ -923,12 +923,12 @@ def run_bench(harness_bin: Path, out_dir: Path) -> Dict[str, Any]:
             curator_chat_eval = page.evaluate(f"""() => {{
               const card = document.querySelector('.curator-run-card[data-spawned-run="{PRIMARY_RUN_ID}"]');
               const updates = document.querySelectorAll('.curator-update-row');
-              const toolSummaries = [...document.querySelectorAll('.tool-pill summary')].map(el => (el.innerText || '').trim());
+              const toolNames = [...document.querySelectorAll('.tool-pill-name')].map(el => (el.innerText || '').trim());
               const hasThinkingSpinner = [...document.querySelectorAll('.badge-thinking')].some(el => el.offsetParent !== null);
               return {{
                 has_curator_run_card: Boolean(card && card.offsetParent !== null),
                 curator_update_count: updates.length,
-                has_russian_tool_labels: toolSummaries.some(t => t.includes('Запуск команды')) && !toolSummaries.some(t => t.includes('run_start')),
+                has_russian_tool_labels: toolNames.some(t => t.includes('Запуск команды')) && !toolNames.some(t => t.includes('run_start')),
                 no_hanging_chat_spinner: !hasThinkingSpinner,
               }};
             }}""")

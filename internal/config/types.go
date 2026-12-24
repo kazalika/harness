@@ -577,6 +577,7 @@ type ResolvedMember struct {
 // Workspace holds the loaded state of $HARNESS_HOME with thread-safe lookup, validation, and upsert.
 type Workspace struct {
 	mu      sync.RWMutex
+	notes   []ModelNote
 	HomeDir string
 	Harness HarnessConfig
 	Local   LocalConfig

@@ -45,7 +45,13 @@ while IFS= read -r file; do
         echo "Unsupported release file: $file" >&2
         exit 1
     fi
-    reject "$cr|$secret" "$src" 'CR or credential'
+    case "$file" in
+        # Compressed WOFF2 has no line endings. Keep every credential/path scan.
+        web/static/vendor/katex/fonts/KaTeX_*.woff2)
+            [ "$(head -c 4 "$src")" = wOF2 ] || exit 1
+            reject "$secret" "$src" 'credential' ;;
+        *) reject "$cr|$secret" "$src" 'CR or credential' ;;
+    esac
     # Exclude synthetic data only in its fixture.
     filter=''
     case "$file" in

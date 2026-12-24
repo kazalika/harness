@@ -124,13 +124,24 @@ export function bindActions({
         renderAll();
         break;
       }
-      case 'stop-chat':
-        if (state.activeChat) {
-          await api(`/api/chats/${encodeURIComponent(state.activeChat.id)}/cancel`, { method: 'POST' });
-          state.chatGenerating = false;
-          renderMainStage();
+      case 'promote-queued-msg':
+      case 'cancel-queued-msg':
+      case 'stop-chat': {
+        if (!state.activeChat || target.disabled) break;
+        const chat = encodeURIComponent(state.activeChat.id);
+        const id = encodeURIComponent(target.dataset.id);
+        const promote = action === 'promote-queued-msg';
+        const path = action === 'stop-chat' ? `cancel?message_id=${id}` : `queue/${id}${promote ? '/promote' : ''}`;
+        target.disabled = true;
+        try {
+          await api(`/api/chats/${chat}/${path}`, {method: action === 'cancel-queued-msg' ? 'DELETE' : 'POST'});
+        } catch (err) {
+          toast(err.message);
+        } finally {
+          target.disabled = false;
         }
         break;
+      }
       case 'edit-context': {
         const modal = document.getElementById('modal-root');
         const c = state.activeChat;
@@ -596,7 +607,7 @@ function bindTopbarEvents({selectChat, selectRun, closeSessionStreams, renderAll
       }
       closeSessionStreams();
       state.tab=tab;
-      if (tab!=='library') state.sidebarTab=tab;
+      if (tab==='chats' || tab==='runs') state.sidebarTab=tab;
       if (state.tab === 'library' && !state.selectedEntityId && !state.creatingEntity) {
         selectLibraryEntity(state.libraryKind, null);
       }

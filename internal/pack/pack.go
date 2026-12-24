@@ -24,7 +24,7 @@ const limit = 64 << 20
 var sensitive = regexp.MustCompile(`(?i)/(home|users)/[^/\s]+|sk-[\w-]{16,}|gh[pousr]_\w{20,}|github_pat_\w{20,}|AIza[\w-]{32,}|(AKIA|ASIA)[A-Z0-9]{16}|-----BEGIN [ A-Z0-9]*PRIVATE KEY-----|(token|password|secret|api[_-]?key)["']?[ \t]*[:=][ \t]*["']?[\w+./-]{12,}`)
 
 func allowed(name string) bool {
-	if name == "harness.yaml" {
+	if name == "harness.yaml" || name == config.ModelNotesFile {
 		return true
 	}
 	root, _, ok := strings.Cut(name, "/")
@@ -97,7 +97,7 @@ func walk(home string, local bool, visit func(string, []byte) error) error {
 			return nil
 		}
 		if d.IsDir() {
-			if name == "harness.yaml" {
+			if name == "harness.yaml" || name == config.ModelNotesFile {
 				return fmt.Errorf("invalid config directory")
 			}
 			return nil
@@ -246,7 +246,7 @@ func Import(home, file, hash string, force bool) error {
 			return fmt.Errorf("invalid pack entry: %q", name)
 		}
 		seen[name] = true
-		if name == "harness.yaml" && !force {
+		if (name == "harness.yaml" || name == config.ModelNotesFile) && !force {
 			if _, err := os.Stat(filepath.Join(stage, name)); err == nil {
 				continue
 			} else if !os.IsNotExist(err) {

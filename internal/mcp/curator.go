@@ -29,6 +29,8 @@ func curatorTools(chat bool) []toolDefinition {
 	add("meta_list_entities", "List Harness definitions by kind or all.", ro, map[string]any{"kind": map[string]any{"type": "string", "enum": []string{"", "all", "persona", "skill", "team"}}})
 	add("meta_get_entity", "Read a definition including its source path and raw content.", ro, entity, "kind", "id")
 	add("meta_delete_entity", "Delete an unused definition, including bundled files for a skill.", destructive, entity, "kind", "id")
+	add("meta_model_insights", "Read live model capabilities, quota, observed turn metrics and notes. Defaults to 30d.", ro, map[string]any{"range": map[string]any{"type": "string", "enum": []string{"7d", "30d", "90d", "365d", "all"}}, "backend": str, "role_tag": str})
+	add("meta_upsert_model_note", "Replace a model's portable note. Never include credentials or user paths.", rw, map[string]any{"backend": str, "model_id": str, "role_tags": map[string]any{"type": "array", "items": str}, "strengths": str, "caveats": str, "quota_tips": str}, "backend", "model_id")
 	if !chat {
 		return tools
 	}
@@ -51,6 +53,21 @@ func curatorTools(chat bool) []toolDefinition {
 
 func callCuratorTool(ctx context.Context, coord CuratorCoordinator, agent AgentContext, name string, raw json.RawMessage) (any, error) {
 	switch name {
+	case "meta_model_insights":
+		var a struct {
+			Range, Backend string
+			RoleTag        string `json:"role_tag"`
+		}
+		if err := decodeToolArgs(raw, &a); err != nil {
+			return nil, err
+		}
+		return coord.ModelInsights(ctx, a.Range, a.Backend, a.RoleTag)
+	case "meta_upsert_model_note":
+		var note config.ModelNote
+		if err := decodeToolArgs(raw, &note); err != nil {
+			return nil, err
+		}
+		return coord.UpsertModelNote(note)
 	case "meta_list_entities", "meta_get_entity", "meta_delete_entity":
 		var a struct{ Kind, ID string }
 		if err := decodeToolArgs(raw, &a); err != nil {

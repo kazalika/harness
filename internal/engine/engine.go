@@ -62,6 +62,8 @@ type Engine struct {
 	runsMu sync.Mutex
 	wakeMu sync.Mutex
 	runs   map[string]*runRuntime
+
+	cliUpdate cliUpdateCoordinator
 }
 
 // New creates and wires a new Engine instance.
@@ -234,11 +236,8 @@ func (e *Engine) Close() error {
 
 	for _, c := range chatList {
 		c.closeSession()
-		// Wait for any in-flight SendChatMessage HTTP goroutine on this chat to finish writing.
-		c.turnMu.Lock()
-		c.turnMu.Unlock()
 	}
-	e.wakeupWG.Wait()
+	e.wakeupWG.Wait() // Joins both human and reactive chat turns.
 	for _, c := range chatList {
 		c.closeSession()
 		c.revokeChatToken(e)

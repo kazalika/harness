@@ -68,6 +68,8 @@ type RunControlArgs struct {
 }
 
 type CuratorCoordinator interface {
+	ModelInsights(ctx context.Context, period, backend, roleTag string) (map[string]any, error)
+	UpsertModelNote(note config.ModelNote) (config.ModelNote, error)
 	ListMetaEntities(kind string) (map[string]any, error)
 	GetMetaEntity(kind, id string) (map[string]string, error)
 	DeleteMetaEntity(ctx context.Context, agent AgentContext, kind, id string) error

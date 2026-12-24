@@ -724,11 +724,15 @@ func (e *cliEnv) cmdChat(ctx context.Context, args []string) int {
 			}
 		}
 
-		if _, err := client.doJSON(ctx, http.MethodPost, "/api/chats/"+chat.ID+"/messages", map[string]string{"text": trimmed}, nil); err != nil {
+		var receipt engine.ChatMessageReceipt
+		if _, err := client.doJSON(ctx, http.MethodPost, "/api/chats/"+chat.ID+"/messages", map[string]string{"text": trimmed}, &receipt); err != nil {
 			fmt.Fprintf(e.stderr, "send message failed: %v\n", err)
 			continue
 		}
 
+		// Older daemons do not return IDs. With a FIFO, skip earlier turns,
+		// including their permission prompts, until our message starts.
+		started := receipt.MessageID == ""
 		printedThoughtHeader := false
 		printedTextDelta := false
 
@@ -736,6 +740,22 @@ func (e *cliEnv) cmdChat(ctx context.Context, args []string) int {
 		err := client.streamSSE(turnCtx, "/api/chats/"+chat.ID+"/events", lastSeq, func(ev store.Event) bool {
 			if ev.Seq > lastSeq {
 				lastSeq = ev.Seq
+			}
+			if !started {
+				if ev.Type != "chat_message_started" && ev.Type != "chat_message_cancelled" {
+					return false
+				}
+				var p struct {
+					MessageID string `json:"message_id"`
+				}
+				if json.Unmarshal(ev.Payload, &p) != nil || p.MessageID != receipt.MessageID {
+					return false
+				}
+				if ev.Type == "chat_message_cancelled" {
+					fmt.Fprintln(e.stdout, "[message removed from queue]")
+					return true
+				}
+				started = true
 			}
 			switch ev.Type {
 			case "thought_delta":
@@ -817,6 +837,9 @@ func (e *cliEnv) cmdChat(ctx context.Context, args []string) int {
 					}
 				}
 				return true
+			case "turn_cancelled":
+				fmt.Fprintln(e.stdout, "\n[turn cancelled]")
+				return true
 			case "turn_failed":
 				var p struct {
 					Error string `json:"error"`
@@ -828,11 +851,19 @@ func (e *cliEnv) cmdChat(ctx context.Context, args []string) int {
 			return false
 		})
 		cancelStream()
-		if err != nil && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_, _ = client.doJSON(stopCtx, http.MethodPost, "/api/chats/"+chat.ID+"/cancel", map[string]any{}, nil)
+			base := "/api/chats/" + chat.ID
+			if !started {
+				// It may have started while the stream was disconnecting.
+				_, _ = client.doJSON(stopCtx, http.MethodDelete, base+"/queue/"+receipt.MessageID, nil, nil)
+			}
+			_, _ = client.doJSON(stopCtx, http.MethodPost, base+"/cancel?message_id="+receipt.MessageID, map[string]any{}, nil)
 			cancel()
 			return 0
+		}
+		if err != nil {
+			fmt.Fprintf(e.stderr, "chat stream: %v\n", err)
 		}
 	}
 }

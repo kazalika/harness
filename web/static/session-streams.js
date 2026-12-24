@@ -1,7 +1,7 @@
 import {state, api, parsePayload, toast} from './api.js';
 import {fragment, patch} from './views/patch.js';
 import {scheduleFeed} from './views/stream.js';
-import {updateChatTurn} from './views/chat.js';
+import {updateChatTurn, renderChatQueue} from './views/chat.js';
 import {graph} from './graph.js';
 
 export function connectChatSSE(chatId, afterSeq, signal, {
@@ -11,6 +11,7 @@ export function connectChatSSE(chatId, afterSeq, signal, {
   signal.addEventListener('abort', () => source.close(), {once:true});
   source.onmessage = (e) => {
     if (signal.aborted || state.activeChatId !== chatId) return;
+    if (!state.activeChat) return;
     let ev = null;
     try { ev = JSON.parse(e.data); } catch { return; }
     if (!ev) return;
@@ -19,10 +20,21 @@ export function connectChatSSE(chatId, afterSeq, signal, {
     afterSeq = ev.seq;
     state.chatEvents.push(ev);
 
-    if (ev.type === 'user_message' || ev.type === 'thought_delta' || ev.type === 'text_delta' || ev.type === 'tool_call') {
+    if (ev.type.startsWith('chat_message_')) {
+      const p = parsePayload(ev);
+      if (Array.isArray(p.queued_messages)) state.activeChat.queued_messages = p.queued_messages;
+      if (ev.type !== 'chat_message_started') {
+        const tray = document.getElementById('chat-queue');
+        if (tray) tray.innerHTML = renderChatQueue(state.activeChat.queued_messages);
+        return;
+      }
+      state.activeChat.active_message_id = p.message_id;
+    }
+    if (ev.type === 'chat_message_started' || ev.type === 'user_message' || ev.type === 'thought_delta' || ev.type === 'text_delta' || ev.type === 'tool_call') {
       if (!state.chatGenerating) {state.chatGenerating = true;renderSidebar();}
     }
-    if (ev.type === 'assistant_message' || ev.type === 'turn_failed') {
+    if (ev.type === 'assistant_message' || ev.type === 'turn_failed' || ev.type === 'turn_cancelled') {
+      state.activeChat.active_message_id = '';
       state.chatGenerating = false;
       loadChatsList().then(renderSidebar);
     }

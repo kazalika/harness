@@ -86,6 +86,10 @@ func (w *Workspace) ValidateReport() []ValidationIssue {
 
 	var issues []ValidationIssue
 
+	if _, err := readModelNotes(w.HomeDir); err != nil {
+		issues = append(issues, ValidationIssue{File: ModelNotesFile, Message: err.Error()})
+	}
+
 	// 1. Validate harness.yaml profile sets.
 	activePS := w.effectiveProfileSetLocked("")
 	if len(w.Harness.ProfileSets) > 0 && w.Harness.DefaultProfileSet != "" {

@@ -320,6 +320,11 @@ func (e *Engine) WaitChatRuns(ctx context.Context, chatID string, runIDs []strin
 		unlock()
 		turnDone = turnCtx.Done()
 		defer func() {
+			// A cancelled turn is unwinding and no longer needs the workspace.
+			if turnCtx.Err() != nil {
+				result, err = nil, turnCtx.Err()
+				return
+			}
 			release, lockErr := e.wsLocks.acquireRoots(turnCtx, cwd, ro)
 			if lockErr != nil {
 				if err == nil {
@@ -402,4 +407,12 @@ func (e *Engine) WaitChatRuns(ctx context.Context, chatID string, runIDs []strin
 			timedOut = true
 		}
 	}
+}
+
+func (e *Engine) UpsertModelNote(note config.ModelNote) (config.ModelNote, error) {
+	saved, err := e.ws.UpsertModelNote(note)
+	if err == nil {
+		e.store.NotifyModelNotes()
+	}
+	return saved, err
 }

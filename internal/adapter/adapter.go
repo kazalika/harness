@@ -164,6 +164,13 @@ const (
 // ToolOutputChunk is an additive, bounded architectural seam for streaming or
 // completed tool command stdout/stderr and exit codes (Future Feature #7).
 // Leaving StreamEvent.ToolResult nil preserves 100% wire compatibility.
+//
+// Snapshot contract: when Output is non-empty, it represents a complete bounded
+// output snapshot for the tool call (replacing any previous Output snapshot), so
+// Stream and Truncated describe that snapshot (including omitted false/empty
+// values under JSON omitempty). When Output is empty, the chunk is a
+// metadata/exit-code-only update that preserves prior Output, Stream, and
+// Truncated state.
 type ToolOutputChunk struct {
 	Output    string `json:"output,omitempty"`
 	Stream    string `json:"stream,omitempty"` // "stdout" | "stderr" | "combined"
@@ -319,21 +326,24 @@ func resolveDefaultFallbackBinary(bin, defaultName string) (string, bool) {
 type CLIInstallOrigin string
 
 const (
-	CLIOriginUnknown  CLIInstallOrigin = "unknown"
-	CLIOriginNpm      CLIInstallOrigin = "npm"
-	CLIOriginHomebrew CLIInstallOrigin = "homebrew"
-	CLIOriginWinget   CLIInstallOrigin = "winget"
-	CLIOriginDirect   CLIInstallOrigin = "direct"
+	CLIOriginUnknown    CLIInstallOrigin = "unknown"
+	CLIOriginNpm        CLIInstallOrigin = "npm"
+	CLIOriginHomebrew   CLIInstallOrigin = "homebrew"
+	CLIOriginWinget     CLIInstallOrigin = "winget"
+	CLIOriginStandalone CLIInstallOrigin = "standalone"
+	CLIOriginDirect     CLIInstallOrigin = CLIOriginStandalone
 )
 
 // CLIInstallInfo describes a detected backend CLI installation.
 type CLIInstallInfo struct {
 	Backend        string           `json:"backend"`
+	Installed      bool             `json:"installed"`
 	BinaryPath     string           `json:"binary_path,omitempty"`
 	ResolvedPath   string           `json:"resolved_path,omitempty"`
 	CurrentVersion string           `json:"current_version,omitempty"`
 	Origin         CLIInstallOrigin `json:"origin"`
 	ManagedBy      string           `json:"managed_by,omitempty"`
+	CanAutoUpdate  bool             `json:"can_auto_update"`
 	UpgradeHint    string           `json:"upgrade_hint,omitempty"`
 }
 
@@ -341,4 +351,11 @@ type CLIInstallInfo struct {
 // inspect CLI installation provenance and support managed CLI upgrades.
 type CLIUpdater interface {
 	InspectCLI(ctx context.Context) (CLIInstallInfo, error)
+	UpdateCLI(ctx context.Context, onLine func(line string)) error
+}
+
+// ModelCacheInvalidator is an optional interface implemented by adapters that
+// cache discovered model catalogs in memory.
+type ModelCacheInvalidator interface {
+	InvalidateModelCache()
 }

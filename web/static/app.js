@@ -1,20 +1,22 @@
+import {initMarkdownEnhancer} from './views/md-enhance.js';
 import {connectChatSSE, connectRunSSE} from './session-streams.js';
 import {fragment, patch} from './views/patch.js';
-import {syncUpgrade, refreshUpgrade, previousView} from './upgrade.js';
+import {syncUpgrade, refreshUpgrade, previousView, notifyCLIActivity} from './upgrade.js';
 import {contextField} from './views/context.js';
 import {roleMetrics} from './views/metrics.js';
 import {saveDrafts, restoreDrafts, draftTarget} from './views/drafts.js';
-import {attachFeed, isFollowing} from './views/stream.js';
+import {attachFeed, isFollowing, keepFollowing} from './views/stream.js';
 import {picker, replaceOptions} from './views/picker.js';
 import {sessions, indicator, bindCommands} from './views/navigation.js';
 import {escapeHTML} from './markdown.js';
 import {state, effortNames, api, toast, parsePayload, formatAutonomyBadge} from './api.js';
-import {renderCreateChatForm, renderActiveChatView} from './views/chat.js';
+import {renderCreateChatForm, renderActiveChatView, renderSpawnedRunCard} from './views/chat.js';
 import {renderRunFeed} from './views/runs.js';
 import {schedulePreview, getLibraryList, renderLibraryView, kindMeta} from './views/library.js';
 import {teamSheet, GraphSummary} from './graph.js';
 import {builder, overrides} from './views/role_builder.js';
 import {renderQuotas} from './views/quotas.js';
+import {renderInsights} from './views/insights.js';
 import {stored, remember} from './views/appearance.js';
 import {closePeek} from './views/peek.js';
 import {bindSubmissions} from './submissions.js';
@@ -54,9 +56,20 @@ async function refreshLists() {
     if (catalog) await loadCatalog();
     await Promise.all([loadChatsList(), loadRunsList()]);
     renderSidebar();
-    if (runs.size && state.tab === 'chats' && !state.creatingChat && state.activeChat &&
-        state.chatEvents.some(x => ['chat_spawned_run','chat_promoted_to_team'].includes(x.type)
-          && runs.has(parsePayload(x).run_id))) renderMainStage();
+    if (runs.size && state.tab === 'chats' && !state.creatingChat && state.activeChat) {
+      for (const card of document.querySelectorAll('#chat-stream [data-spawned-run]')) {
+        const runId = card.dataset.spawnedRun;
+        if (!runs.has(runId)) continue;
+        const event = state.chatEvents.find(e => ['chat_spawned_run','chat_promoted_to_team'].includes(e.type)
+          && parsePayload(e).run_id === runId);
+        if (!event) continue;
+        const p = parsePayload(event);
+        patch(card, fragment(renderSpawnedRunCard({
+          runId, teamId: p.team_id, teamName: p.team_name, goal: p.goal, status: p.status,
+        })));
+      }
+      keepFollowing();
+    }
   } finally {
     refreshDebounceId = refreshPending ? setTimeout(refreshLists, 220) : null;
   }
@@ -65,6 +78,7 @@ async function refreshLists() {
 // --- Bootstrap & Global Sync ---
 
 async function init() {
+  initMarkdownEnhancer();
   const navigation = {
     selectChat, selectRun, loadChatsList, loadRunsList, renderAll, renderMainStage,
     currentSession: () => session,
@@ -102,8 +116,8 @@ async function init() {
   document.addEventListener('visibilitychange', scheduleQuota);
   syncUpgrade(state.system);
   const view = previousView();
-  if (view?.tab === 'library') {
-    state.tab = 'library';
+  if (view?.tab === 'library' || view?.tab === 'insights') {
+    state.tab = view.tab;
     renderAll();
   } else if (view?.creating && ['chats', 'runs'].includes(view.tab)) {
     state.tab = state.sidebarTab = view.tab;
@@ -271,7 +285,34 @@ function connectGlobalSSE() {
     let ev = null;
     try { ev = JSON.parse(e.data); } catch { return; }
     if (!ev) return;
-    if (ev.type === 'daemon_upgrade_status') return syncUpgrade(ev.payload);
+    if (ev.type === 'daemon_upgrade_status') {
+      syncUpgrade(ev.payload);
+      notifyCLIActivity();
+      return;
+    }
+    if (ev.type === 'catalog_updated') {
+      const p = parsePayload(ev);
+      notifyCLIActivity();
+      Promise.all([loadSystemStatus(), loadCatalog()]).then(() => {
+        if ((state.tab === 'chats' && (state.creatingChat || state.activeChat)) ||
+            (state.tab === 'runs' && state.creatingRun) ||
+            state.tab === 'insights') {
+          renderMainStage();
+        }
+      });
+      if (p.reason === 'cli_updated' && p.backend) {
+        const ver = p.version ? ` (${p.version})` : '';
+        toast(`Каталог моделей обновлён после обновления ${p.backend}${ver}`);
+      }
+      return;
+    }
+    if ([
+      'chat_message_started', 'user_message', 'assistant_message', 'turn_started', 'turn_completed',
+      'turn_failed', 'turn_cancelled', 'turn_cancelled_or_failed',
+      'run_started', 'run_completed', 'run_failed', 'run_stopped',
+    ].includes(ev.type)) {
+      notifyCLIActivity();
+    }
 
     if (ev.type==='artifact_updated') chatBoards.delete(ev.target_id);
     if (ev.scope==='run' && ['message_queued','message_delivered','turn_completed','turn_cancelled_or_failed'].includes(ev.type) && state.tab==='chats') {
@@ -412,6 +453,7 @@ function renderStageContent() {
     state.tab==='chats' && !state.creatingChat ? state.activeChatId : '';
   if (!scope || stage.dataset.scope!==scope) closePeek();
   stage.dataset.scope=scope || '';
+  if (state.tab === 'insights') return renderInsights(stage);
 
   // Preserve composer text & focus across live SSE re-renders
   const activeEl = document.activeElement;
@@ -436,7 +478,24 @@ function renderStageContent() {
     } else {
       const sameChat = savedChatInput?.dataset.chat===state.activeChatId;
       const composer = sameChat && document.querySelector('.composer-inner:has(.pick[aria-expanded=true])');
+      // Status and permission events rebuild the stage. Reconcile assistant
+      // bodies by turn so completed diagrams and expanded code survive too.
+      const bodies = new Map();
+      if (sameChat) {
+        for (const body of stage.querySelectorAll('#chat-stream [data-turn] > .md-body')) {
+          bodies.set(body.parentElement.dataset.turn, body);
+        }
+      }
       stage.innerHTML = renderActiveChatView();
+      if (bodies.size) {
+        for (const fresh of stage.querySelectorAll('#chat-stream [data-turn] > .md-body')) {
+          const body = bodies.get(fresh.parentElement.dataset.turn);
+          if (body) {
+            patch(body, fresh);
+            fresh.replaceWith(body);
+          }
+        }
+      }
       if (composer) stage.querySelector('.composer-inner').replaceWith(composer);
       const nextChatInput = document.getElementById('chat-input');
       if (savedChatInput?.dataset.chat===state.activeChatId && nextChatInput && chatDraft && chatDraft.value) {

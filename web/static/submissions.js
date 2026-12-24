@@ -5,6 +5,12 @@ import {follow} from './views/stream.js';
 import {state, api, toast} from './api.js';
 import {overrides} from './views/role_builder.js';
 
+function messageID() {
+  return crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+const pendingChat = new Map();
+
 export function bindSubmissions({
   currentSession, selectChat, selectRun, loadChatsList, loadRunsList, renderAll, renderMainStage,
 }) {
@@ -53,7 +59,7 @@ export function bindSubmissions({
         const created = await api('/api/chats', { method: 'POST', body: payload });
         if (initialPrompt) {
           await api(`/api/chats/${encodeURIComponent(created.id)}/messages`, {
-            method:'POST',body:{text:initialPrompt},
+            method:'POST',body:{text:initialPrompt, message_id:messageID()},
           });
         }
         clearPaths();
@@ -67,25 +73,30 @@ export function bindSubmissions({
     }
 
     if (form.id === 'form-send-chat') {
-      if (!state.activeChat || state.chatGenerating) return;
+      if (!state.activeChat) return;
       const input = document.getElementById('chat-input');
       const text = input ? input.value.trim() : '';
       if (!text) return;
       const chatId = state.activeChat.id;
+      const interrupt = !!document.getElementById('chat-msg-interrupt')?.checked;
+      // Ignore repeated Enter on an unacknowledged draft. A new draft stays editable.
+      const previous = pendingChat.get(chatId);
+      const retry = previous?.text === text && previous.interrupt === interrupt;
+      if (retry && previous.sending) return;
+      const request = {text, interrupt, message_id: retry ? previous.message_id : messageID(), sending: true};
+      pendingChat.set(chatId, request);
       const clear = submitted(input);
       follow();
-      state.chatGenerating = true;
       try {
-        await api(`/api/chats/${encodeURIComponent(state.activeChat.id)}/messages`, {
+        await api(`/api/chats/${encodeURIComponent(chatId)}/messages`, {
           method: 'POST',
-          body: { text },
+          body: {text, interrupt, message_id: request.message_id},
         });
+        if (pendingChat.get(chatId) === request) pendingChat.delete(chatId);
         clear();
       } catch (err) {
-        if (generation !== currentSession() || state.activeChatId !== chatId) return toast(err.message);
-        state.chatGenerating = false;
+        request.sending = false;
         toast(`Ошибка отправки: ${err.message}`);
-        renderMainStage();
       }
       return;
     }

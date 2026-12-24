@@ -520,7 +520,7 @@ func (s *Server) handleToolCall(ctx context.Context, w http.ResponseWriter, reqI
 		}
 		writeToolText(w, reqID, "Run marked as completed. Finish your response immediately without calling any more tools.", false)
 
-	case "meta_list_entities", "meta_get_entity", "meta_delete_entity", "run_start", "run_list", "run_inspect", "run_read_artifact", "run_send", "run_control", "run_wait":
+	case "meta_model_insights", "meta_upsert_model_note", "meta_list_entities", "meta_get_entity", "meta_delete_entity", "run_start", "run_list", "run_inspect", "run_read_artifact", "run_send", "run_control", "run_wait":
 		if !agent.HasHarnessMeta || (strings.HasPrefix(callParams.Name, "run_") && (agent.IsTeamRun || agent.ChatID == "")) {
 			writeToolText(w, reqID, "permission denied: "+callParams.Name, true)
 			return

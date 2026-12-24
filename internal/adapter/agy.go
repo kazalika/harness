@@ -1120,8 +1120,10 @@ type acpSessionUpdateParams struct {
 		SessionUpdate string          `json:"sessionUpdate"`
 		Title         string          `json:"title,omitempty"`
 		MessageID     string          `json:"messageId,omitempty"`
-		Content       rawJSONSlice    `json:"content,omitempty"`
-		ToolCallID    string          `json:"toolCallId,omitempty"`
+		Content        rawJSONSlice    `json:"content,omitempty"`
+		RawOutput      rawJSONSlice    `json:"rawOutput,omitempty"`
+		RawOutputSnake rawJSONSlice    `json:"raw_output,omitempty"`
+		ToolCallID     string          `json:"toolCallId,omitempty"`
 		Name          string          `json:"name,omitempty"`
 		Status        string          `json:"status,omitempty"`
 		Kind          string          `json:"kind,omitempty"`
@@ -1340,6 +1342,10 @@ func (s *agySession) applySessionUpdate(p *acpSessionUpdateParams) {
 			ts.seenToolCalls[tcID] = true
 			ts.toolCallsCount++
 		}
+		rawOut := p.Update.RawOutput
+		if len(rawOut) == 0 {
+			rawOut = p.Update.RawOutputSnake
+		}
 		ev = &StreamEvent{
 			Type:       StreamToolCall,
 			ToolCallID: p.Update.ToolCallID,
@@ -1348,9 +1354,14 @@ func (s *agySession) applySessionUpdate(p *acpSessionUpdateParams) {
 			ToolKind:   p.Update.Kind,
 			Title:      p.Update.Title,
 			ToolArgs:   p.Update.Args,
+			ToolResult: extractAgyToolResult(p.Update.Content, rawOut, p.Update.Status),
 		}
 
 	case "tool_call_update":
+		rawOut := p.Update.RawOutput
+		if len(rawOut) == 0 {
+			rawOut = p.Update.RawOutputSnake
+		}
 		ev = &StreamEvent{
 			Type:       StreamToolCallUpdate,
 			ToolCallID: p.Update.ToolCallID,
@@ -1359,6 +1370,7 @@ func (s *agySession) applySessionUpdate(p *acpSessionUpdateParams) {
 			ToolKind:   p.Update.Kind,
 			Title:      p.Update.Title,
 			ToolArgs:   p.Update.Args,
+			ToolResult: extractAgyToolResult(p.Update.Content, rawOut, p.Update.Status),
 		}
 
 	case "usage_update":

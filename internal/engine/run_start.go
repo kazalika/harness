@@ -172,19 +172,23 @@ func (e *Engine) StartRun(ctx context.Context, params StartRunParams) (*store.Ru
 	// Capture starting quota percentage if primary entry adapter supports QueryQuota.
 	if entryAg := rt.agents[rt.entryID]; entryAg != nil {
 		if ad, exists := e.GetAdapter(entryAg.resolved.Backend); exists {
-			// Close waits for startup, so interrupt this optional probe on shutdown.
-			quotaCtx, cancel := context.WithCancel(ctx)
-			stop := context.AfterFunc(e.lifetime, cancel)
-			q, qErr := ad.QueryQuota(quotaCtx)
-			stop()
-			cancel()
-			if qErr == nil && q != nil {
-				pct := q.MinRemainingPctForModel(entryAg.resolved.Model)
-				_, _ = e.store.MutateRun(runID, func(r *store.RunRecord) error {
-					r.Metrics.StartQuotaPct = &pct
-					r.Metrics.LastQuotaPct = &pct
-					return nil
-				})
+			if releaseProbe, ok := e.tryAcquireBackendTurn(entryAg.resolved.Backend); ok {
+				// Close waits for startup, so interrupt this optional probe on shutdown.
+				quotaCtx, cancel := context.WithCancel(ctx)
+				stop := context.AfterFunc(e.lifetime, cancel)
+				q, qErr := ad.QueryQuota(quotaCtx)
+				stop()
+				cancel()
+				releaseProbe()
+				if qErr == nil && q != nil {
+					e.RecordQuota(ad.Name(), q)
+					pct := q.MinRemainingPctForModel(entryAg.resolved.Model)
+					_, _ = e.store.MutateRun(runID, func(r *store.RunRecord) error {
+						r.Metrics.StartQuotaPct = &pct
+						r.Metrics.LastQuotaPct = &pct
+						return nil
+					})
+				}
 			}
 		}
 	}

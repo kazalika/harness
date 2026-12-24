@@ -1,3 +1,4 @@
+import {fragment, patch} from './patch.js';
 import {contextField, workspacePaths} from './context.js';
 import {chatUsage, tokenSummary} from './metrics.js';
 import {teamSheet} from '../graph.js';
@@ -6,6 +7,7 @@ import { icon } from '../icons.js';
 import { escapeHTML, renderMarkdown } from '../markdown.js';
 import { state, effortNames, providerNames, accessNames, getAllAvailableModels, getActiveProfileTiers, defaultModelForBackend, renderBackendModelOptionsHTML, getSystemDefaultAutonomy, normalizeAutonomyUI, isFullAccess, formatAutonomyBadge, formatDuration, toolLabel, statusLabel, parsePayload } from '../api.js';
 import { indicator, sessionCode } from './navigation.js';
+import { mergeToolResult, renderToolResult, toolExitBadge, hasToolResult } from './tool_output.js';
 function options(values, labels, current) {
   return values.map(value => {
     const label = Object.hasOwn(labels, value) ? labels[value] : value;
@@ -176,13 +178,17 @@ function buildChatBlocks(events,curTurn = null) {
           name: p.tool_name || 'tool',
           status: p.tool_status || 'running',
           args: p.tool_args,
+          result: mergeToolResult(null, p.tool_result),
         });
         break;
       }
       case 'tool_call_update': {
         const t = ensureTurn(ev.timestamp);
         const found = t.tools.find((x) => x.id === p.tool_call_id);
-        if (found && p.tool_status) found.status = p.tool_status;
+        if (found) {
+          if (p.tool_status) found.status = p.tool_status;
+          if (p.tool_result) found.result = mergeToolResult(found.result, p.tool_result);
+        }
         break;
       }
       case 'permission_requested': {
@@ -215,6 +221,20 @@ function buildChatBlocks(events,curTurn = null) {
         t.durationMs = p.duration_ms;
         t.toolCallsCount = p.tool_calls_count ?? t.tools.length;
         t.completed = true;
+        curTurn = null;
+        break;
+      }
+      case 'turn_cancelled': {
+        const t = ensureTurn(ev.timestamp);
+        t.usage = p.usage || t.usage;
+        t.durationMs = p.duration_ms;
+        t.toolCallsCount = p.tool_calls_count ?? t.tools.length;
+        t.cancelled = true;
+        t.completed = true;
+        t.permissions = t.permissions.filter(pm => pm.resolved);
+        for (const tool of t.tools) {
+          if (['running', 'in_progress'].includes(tool.status)) tool.status = 'cancelled';
+        }
         curTurn = null;
         break;
       }
@@ -305,7 +325,9 @@ export function updateChatTurn(stream) {
     return;
   }
   const body = current.querySelector(':scope > .md-body');
-  if (batch.some(e=>e.type === 'text_delta')) body.innerHTML = renderMarkdown(liveTurn.text);
+  if (batch.some(e=>e.type === 'text_delta')) {
+    patch(body, fragment(`<div class="md-body">${renderMarkdown(liveTurn.text)}</div>`));
+  }
   if (batch.some(e=>e.type !== 'text_delta')) {
     const old = current.querySelector('.actions');
     const content = old?.querySelector('.thinking-content');
@@ -325,12 +347,27 @@ export function updateChatTurn(stream) {
   }
 }
 
+export function renderChatQueue(queue = []) {
+  if (!queue.length) return '';
+  return `<ol class="chat-queue-tray" aria-label="Очередь сообщений">${queue.map((m, i) => `
+    <li>
+      <span class="queue-position">${i + 1}</span>
+      <span class="queue-preview">${escapeHTML(m.text.slice(0, 256))}</span>
+      <button type="button" data-action="promote-queued-msg" data-id="${escapeHTML(m.message_id)}"
+        title="Прервать текущий ответ и отправить сейчас" aria-label="Отправить сообщение ${i + 1} сейчас">⚡</button>
+      <button type="button" data-action="cancel-queued-msg" data-id="${escapeHTML(m.message_id)}"
+        title="Убрать из очереди" aria-label="Убрать сообщение ${i + 1} из очереди">×</button>
+    </li>`).join('')}</ol>`;
+}
+
 function renderActiveChatView() {
   document.querySelectorAll('[data-disclosure]').forEach(rememberDisclosure);
   const c = state.activeChat;
   const models = getAllAvailableModels();
   const backends = Array.from(new Set([c.backend, 'agy', 'codex', ...models.map((m) => m.backend)].filter(Boolean)));
   const blocks = buildChatBlocks(state.chatEvents);
+  const checkbox = document.getElementById('chat-msg-interrupt');
+  const interrupt = checkbox?.checked && checkbox.dataset.turn === c.active_message_id;
 
   const streamHTML = blocks.length === 0
     ? `<div class="empty-state">Напишите сообщение ниже, чтобы начать работу в <code>${escapeHTML(c.cwd)}</code>.</div>`
@@ -354,7 +391,6 @@ function renderActiveChatView() {
       <div class="chat-controls">
         <button class="btn btn-sm" data-action="edit-context">Контекст</button>
         <button class="btn btn-sm" data-action="metrics" aria-pressed="${document.body.classList.contains('metrics')}">Σ Метрики</button>
-        ${state.chatGenerating ? `<button type="button" class="btn btn-sm btn-danger" data-action="stop-chat">Стоп</button>` : ''}
         <button type="button" class="btn btn-sm btn-purple" data-action="open-promote-modal">Передать команде ↗</button>
       </div>
     </div>
@@ -365,6 +401,7 @@ function renderActiveChatView() {
     </div>
 
     <form id="form-send-chat" class="composer-bar">
+      <div id="chat-queue" aria-live="polite">${renderChatQueue(c.queued_messages)}</div>
       <div class="composer-inner">
         <textarea id="chat-input" data-chat="${escapeHTML(c.id)}" rows="2" placeholder="Написать ${escapeHTML(c.model)} (Enter — отправить, Shift+Enter — новая строка)…"></textarea>
         ${picker(`id="live-chat-autonomy" class="select-sm" title="Сменить режим доступа в живой сессии"`, `${options(Object.keys(accessNames), accessNames, curChatAutonomy)}`, `Сменить режим доступа в живой сессии`)}
@@ -372,9 +409,54 @@ function renderActiveChatView() {
         ${picker(`id="live-chat-model" class="select-sm" title="Модель выбранного провайдера"`, `${renderBackendModelOptionsHTML(c.backend, c.model)}`, `Модель выбранного провайдера`)}
         ${picker(`id="live-chat-effort" class="select-sm" title="Уровень усилия (effort)"`, `${options(Object.keys(effortNames),effortNames,c.effort || 'medium')}`, `Уровень усилия (effort)`)}
 
-        <button type="submit" class="btn btn-primary btn-sm" ${state.chatGenerating ? 'disabled' : ''}>Отправить</button>
+        <div class="chat-send-controls">
+          ${state.chatGenerating ? `
+            <label class="interrupt-label" title="Прервать текущий ответ при отправке">
+              <input type="checkbox" id="chat-msg-interrupt" data-turn="${escapeHTML(c.active_message_id || '')}" ${interrupt ? 'checked' : ''}>Прервать
+            </label>
+            <button type="button" class="btn btn-sm btn-danger" data-action="stop-chat" data-id="${escapeHTML(c.active_message_id || '')}" title="Остановить текущий ответ">Стоп</button>` : ''}
+          <button type="submit" class="btn btn-primary btn-sm">Отправить</button>
+        </div>
       </div>
     </form>
+  `;
+}
+
+export function renderSpawnedRunCard(b) {
+  const liveRun = state.runs.find((r) => r.id === b.runId);
+  const status = liveRun?.status || b.status || 'running';
+  const teamTitle = liveRun?.team_name || b.teamName || b.teamId || 'Команда';
+  const goalText = liveRun?.goal || b.goal || '';
+  const m = liveRun?.metrics;
+  const stats = [];
+  if (m) {
+    if (m.total_turns != null) stats.push(`${Number(m.total_turns)} ходов`);
+    if (m.total_tool_calls != null) stats.push(`${Number(m.total_tool_calls)} вызовов`);
+    if (m.wall_time_ms) stats.push(formatDuration(m.wall_time_ms));
+  }
+  const tone = status === 'completed' ? 'is-completed'
+    : (status === 'failed' || status === 'stopped') ? 'is-failed'
+    : (status.startsWith('waiting') || status.startsWith('paused')) ? 'is-attention'
+    : 'is-active';
+  return `
+    <div class="msg-card curator-run-card ${tone}" data-spawned-run="${escapeHTML(b.runId)}">
+      <div class="mini-sheet" data-action="jump-run" data-id="${escapeHTML(b.runId)}">${teamSheet(state.catalog.teams.find(t=>t.id===(liveRun?.team_id || b.teamId)),liveRun || {id:b.runId,status},state.traffic.get(b.runId),null,true)}</div>
+      <div class="curator-run-body">
+        <div class="curator-run-top">
+          <div class="curator-run-head">
+            ${indicator(status)}
+            <strong class="curator-run-team" title="${escapeHTML(teamTitle)}">${escapeHTML(teamTitle)}</strong>
+            <span class="curator-run-status">${escapeHTML(statusLabel(status))}</span>
+          </div>
+        </div>
+        ${goalText ? `<div class="curator-run-goal">${escapeHTML(goalText)}</div>` : ''}
+        <div class="curator-run-meta">
+          <code title="${escapeHTML(b.runId)}">${liveRun?sessionCode("runs",liveRun.id):escapeHTML(b.teamId)}</code>
+          ${stats.map((s) => `<span>${escapeHTML(s)}</span>`).join('')}
+          <button type="button" class="btn btn-sm curator-jump-btn" data-action="jump-run" data-id="${escapeHTML(b.runId)}">Открыть запуск →</button>
+        </div>
+      </div>
+    </div>
   `;
 }
 
@@ -393,41 +475,7 @@ function renderChatBlock(b, chat) {
     return `<div class="msg-card msg-system"><div class="md-body">${renderMarkdown(b.text)}</div></div>`;
   }
   if (b.kind === 'spawned_run' || b.kind === 'promoted') {
-    const liveRun = state.runs.find((r) => r.id === b.runId);
-    const status = liveRun?.status || b.status || 'running';
-    const teamTitle = liveRun?.team_name || b.teamName || b.teamId || 'Команда';
-    const goalText = liveRun?.goal || b.goal || '';
-    const m = liveRun?.metrics;
-    const stats = [];
-    if (m) {
-      if (m.total_turns != null) stats.push(`${Number(m.total_turns)} ходов`);
-      if (m.total_tool_calls != null) stats.push(`${Number(m.total_tool_calls)} вызовов`);
-      if (m.wall_time_ms) stats.push(formatDuration(m.wall_time_ms));
-    }
-    const tone = status === 'completed' ? 'is-completed'
-      : (status === 'failed' || status === 'stopped') ? 'is-failed'
-      : (status.startsWith('waiting') || status.startsWith('paused')) ? 'is-attention'
-      : 'is-active';
-    return `
-      <div class="msg-card curator-run-card ${tone}" data-spawned-run="${escapeHTML(b.runId)}">
-        <div class="mini-sheet" data-action="jump-run" data-id="${escapeHTML(b.runId)}">${teamSheet(state.catalog.teams.find(t=>t.id===(liveRun?.team_id || b.teamId)),liveRun || {id:b.runId,status},state.traffic.get(b.runId),null,true)}</div>
-        <div class="curator-run-body">
-          <div class="curator-run-top">
-            <div class="curator-run-head">
-              ${indicator(status)}
-              <strong class="curator-run-team" title="${escapeHTML(teamTitle)}">${escapeHTML(teamTitle)}</strong>
-              <span class="curator-run-status">${escapeHTML(statusLabel(status))}</span>
-            </div>
-          </div>
-          ${goalText ? `<div class="curator-run-goal">${escapeHTML(goalText)}</div>` : ''}
-          <div class="curator-run-meta">
-            <code title="${escapeHTML(b.runId)}">${liveRun?sessionCode("runs",liveRun.id):escapeHTML(b.teamId)}</code>
-            ${stats.map((s) => `<span>${escapeHTML(s)}</span>`).join('')}
-            <button type="button" class="btn btn-sm curator-jump-btn" data-action="jump-run" data-id="${escapeHTML(b.runId)}">Открыть запуск →</button>
-          </div>
-        </div>
-      </div>
-    `;
+    return renderSpawnedRunCard(b);
   }
   if (b.kind === 'curator_update') {
     const titles = {
@@ -505,6 +553,7 @@ function renderChatBlock(b, chat) {
       ${actions(b)}
       ${permsHTML}
       <div class="md-body">${renderMarkdown(b.text)}</div>
+      ${b.cancelled ? '<span class="chat-cancelled">Ответ остановлен пользователем</span>' : ''}
       ${errHTML}
       ${metricsHTML}
     </div>
@@ -553,13 +602,18 @@ export function actions(b) {
   const toolsHTML = b.tools.length > 0 ? `
     <div class="tool-pills">
       ${b.tools.map((tc) => `
-        <details class="tool-pill" ${disclosure(b,"tool:"+tc.id,false)}>
-          <summary>
-            <span>${icon('code')} ${escapeHTML(toolLabel(tc.name))}</span>
-            <span>${escapeHTML(statusLabel(tc.status))}</span>
-          </summary>
-          ${tc.args ? `<pre>${escapeHTML(typeof tc.args === 'string' ? tc.args : JSON.stringify(tc.args, null, 2))}</pre>` : ''}
-        </details>
+        <div class="tool-pill tool-item">
+          <span class="tool-pill-name">${icon('code')} ${escapeHTML(toolLabel(tc.name))}</span>
+          <span class="tool-pill-meta">${escapeHTML(statusLabel(tc.status))}</span>
+          ${tc.args ? `<details ${disclosure(b,'tool:'+tc.id+':args',false)}>
+            <summary>${typeof tc.args === 'string' ? 'Команда' : 'Параметры'}</summary>
+            <pre>${escapeHTML(typeof tc.args === 'string' ? tc.args : JSON.stringify(tc.args, null, 2))}</pre>
+          </details>` : ''}
+          ${hasToolResult(tc) ? `<details ${disclosure(b,'tool:'+tc.id+':out',false)}>
+            <summary>Вывод ${toolExitBadge(tc)}</summary>
+            ${renderToolResult(tc)}
+          </details>` : ''}
+        </div>
       `).join('')}
     </div>
   ` : '';

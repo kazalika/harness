@@ -58,13 +58,20 @@ type PromoteChatParams struct {
 }
 
 type chatRuntime struct {
-	turnMu     sync.Mutex
-	skillsRoot string
-	configMu   sync.Mutex // serialize session setup with switches, never held during PromptTurn
+	turnMu       sync.Mutex // excludes context changes during a turn
+	queueMu      sync.Mutex // serializes queue commits, executor transitions and snapshots
+	deleting     bool
+	executorDone chan struct{}
+	activeID     string
+	waiters      map[string]*chatWaiter
+	skillsRoot   string
+	configMu     sync.Mutex // serialize session setup with switches, never held during PromptTurn
 
 	mu                   sync.Mutex
 	turnID               uint64
 	cancelTurn           context.CancelFunc
+	cancelReason         string
+	turnBackend          string
 	session              adapter.AgentSession
 	backend              string
 	mcpToken             string
@@ -74,7 +81,6 @@ type chatRuntime struct {
 	wsUnlock             func()
 	wsTurnCtx            context.Context
 	pendingNotifications []CuratorNotification
-	drainerRunning       bool
 	autoWakeupsSinceUser int
 }
 
@@ -369,91 +375,113 @@ func (e *Engine) SwitchChatModel(ctx context.Context, chatID string, params Swit
 	return updated, nil
 }
 
-// SendChatMessage executes a user message turn in a Single Chat, streaming events into events.jsonl.
-func (e *Engine) SendChatMessage(ctx context.Context, chatID, text string) (*adapter.TurnResult, error) {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return nil, fmt.Errorf("chat message must not be empty")
-	}
-
-	rt := e.getOrCreateChatRuntime(chatID)
-	rt.turnMu.Lock()
-	defer rt.turnMu.Unlock()
-
-	return e.runChatTurnLocked(ctx, rt, chatID, text, true)
+type chatTurnMeta struct {
+	Backend   string
+	Model     string
+	Effort    string
+	PersonaID string
 }
 
-// runChatTurnLocked is the single executor for human and reactive turns.
-// Both callers hold turnMu. The mutex gives exclusion, not FIFO ordering.
-// A future inbox should order human messages before this point and coalesce
-// only notifications, preserving the wakeup limit and drain reservations.
-func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID, text string, human bool) (*adapter.TurnResult, error) {
-	if ctx.Value(reservedChat{}) != chatID {
-		admitted, finish, err := e.admit(ctx, chatID)
-		if err != nil {
-			return nil, err
-		}
-		defer finish()
-		ctx = admitted
-	}
-	if err := e.lifetime.Err(); err != nil {
-		return nil, err
-	}
-	ctx, cancel := context.WithCancel(ctx)
+func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID, messageID, text string, human bool) (*adapter.TurnResult, chatTurnMeta, error) {
 	rt.mu.Lock()
-	rt.turnID++
 	id := rt.turnID
-	rt.cancelTurn = cancel
 	rt.mu.Unlock()
+
+	var chat *store.ChatRecord
+	var meta chatTurnMeta
+	var releaseBackend func()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, meta, err
+		}
+		var err error
+		chat, err = e.store.GetChat(chatID)
+		if err != nil {
+			return nil, meta, err
+		}
+		meta = chatTurnMeta{
+			Backend:   chat.Backend,
+			Model:     chat.Model,
+			Effort:    chat.Effort,
+			PersonaID: chat.PersonaID,
+		}
+		rel, err := e.acquireBackendTurn(ctx, chat.Backend)
+		if err != nil {
+			return nil, meta, err
+		}
+
+		rt.configMu.Lock()
+		if err := ctx.Err(); err != nil {
+			rt.configMu.Unlock()
+			rel()
+			return nil, meta, err
+		}
+		recheck, err := e.store.GetChat(chatID)
+		if err != nil {
+			rt.configMu.Unlock()
+			rel()
+			return nil, meta, err
+		}
+		if !strings.EqualFold(strings.TrimSpace(recheck.Backend), strings.TrimSpace(chat.Backend)) {
+			rt.configMu.Unlock()
+			rel()
+			continue
+		}
+		chat = recheck
+		meta = chatTurnMeta{
+			Backend:   chat.Backend,
+			Model:     chat.Model,
+			Effort:    chat.Effort,
+			PersonaID: chat.PersonaID,
+		}
+		releaseBackend = rel
+		rt.mu.Lock()
+		rt.turnBackend = chat.Backend
+		rt.mu.Unlock()
+		break
+	}
 	defer func() {
 		rt.mu.Lock()
 		if rt.turnID == id {
-			rt.cancelTurn = nil
+			rt.turnBackend = ""
 		}
 		rt.mu.Unlock()
-		cancel()
+		releaseBackend()
 	}()
-	stop := context.AfterFunc(e.lifetime, cancel)
-	defer stop()
 
-	rt.configMu.Lock()
 	preparing := true
 	defer func() {
 		if preparing {
 			rt.configMu.Unlock()
 		}
 	}()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	chat, err := e.store.GetChat(chatID)
-	if err != nil {
-		return nil, err
-	}
+	var err error
 
 	ad, ok := e.GetAdapter(chat.Backend)
 	if !ok {
-		return nil, fmt.Errorf("unknown backend adapter %q", chat.Backend)
+		return nil, meta, fmt.Errorf("unknown backend adapter %q", chat.Backend)
 	}
 
 	sess, liveBackend := rt.getSession()
 	reuse := sess != nil && strings.EqualFold(liveBackend, chat.Backend)
 	var priorEvents []store.Event
 	if !reuse && !e.hydrator.ShouldNativeResume(chat.LastProviderBackend, chat.Backend, chat.ProviderSessionID, false) {
-		priorEvents, err = e.store.ReadChatEvents(chatID, 0)
+		events, err := e.store.ReadChatEvents(chatID, 0)
 		if err != nil {
-			return nil, err
+			return nil, meta, err
+		}
+		// Queue bookkeeping alone must not trigger hydration on a fresh chat.
+		for _, ev := range events {
+			if !strings.HasPrefix(ev.Type, "chat_message_") {
+				priorEvents = append(priorEvents, ev)
+			}
 		}
 	}
 
 	if human {
-		if _, err := e.store.AppendChatEvent(chatID, "user_message", "user", map[string]string{"text": text}); err != nil {
-			return nil, err
+		if _, err := e.store.AppendChatEvent(chatID, "user_message", "user", map[string]string{"text": text, "message_id": messageID}); err != nil {
+			return nil, meta, err
 		}
-
-		rt.mu.Lock()
-		rt.autoWakeupsSinceUser = 0
-		rt.mu.Unlock()
 
 		// Auto-title chat on first message if title is still "New Chat".
 		if chat.TurnCount == 0 && (chat.Title == "" || chat.Title == "New Chat") {
@@ -467,6 +495,9 @@ func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID,
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, meta, err
+	}
 	var persona *config.Persona
 	wsAccess := config.WorkspaceReadWrite
 	if chat.PersonaID != "" {
@@ -483,7 +514,7 @@ func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID,
 	if !reuse {
 		sess, hydrated, hydratedBrief, err = e.ensureChatSession(ctx, rt, ad, chat, persona, wsAccess, priorEvents)
 		if err != nil {
-			return nil, err
+			return nil, meta, err
 		}
 	}
 	preparing = false
@@ -501,7 +532,7 @@ func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID,
 	roots := append(contextDirs(chat.Cwd, chat.ContextPaths, chat.FocusFiles), chat.Cwd)
 	unlockCwd, err := e.wsLocks.acquireRoots(ctx, roots, wsAccess == config.WorkspaceReadOnly)
 	if err != nil {
-		return nil, err
+		return nil, meta, err
 	}
 	rt.mu.Lock()
 	rt.wsRoots, rt.wsLockReadOnly, rt.wsUnlock, rt.wsTurnCtx = roots, wsAccess == config.WorkspaceReadOnly, unlockCwd, ctx
@@ -517,9 +548,19 @@ func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID,
 	}()
 
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, meta, err
 	}
+	// An adapter may still deliver a callback while PromptTurn unwinds.
+	var streamMu sync.Mutex
+	var settled bool
+	var lastUsage *adapter.TokenUsage
+	var toolCalls int
 	res, turnErr := sess.PromptTurn(ctx, promptToSend, func(ev adapter.StreamEvent) {
+		streamMu.Lock()
+		defer streamMu.Unlock()
+		if settled {
+			return
+		}
 		switch ev.Type {
 		case adapter.StreamSessionInfo:
 			if ev.Title != "" {
@@ -534,6 +575,7 @@ func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID,
 		case adapter.StreamTextDelta:
 			_, _ = e.store.AppendChatEvent(chatID, "text_delta", "assistant", map[string]string{"text": ev.Text})
 		case adapter.StreamToolCall:
+			toolCalls++
 			_, _ = e.store.AppendChatEvent(chatID, "tool_call", "assistant", ev)
 		case adapter.StreamToolCallUpdate:
 			_, _ = e.store.AppendChatEvent(chatID, "tool_call_update", "assistant", ev)
@@ -542,16 +584,34 @@ func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID,
 		case adapter.StreamPermissionResolved:
 			_, _ = e.store.AppendChatEvent(chatID, "permission_resolved", "assistant", ev)
 		case adapter.StreamUsageUpdate:
+			if ev.Usage != nil {
+				u := *ev.Usage
+				lastUsage = &u
+			}
 			_, _ = e.store.AppendChatEvent(chatID, "usage_update", "assistant", ev)
 		}
 	})
+
+	rt.mu.Lock()
+	rt.cancelTurn = nil
+	if rt.cancelReason != "" {
+		turnErr = context.Canceled
+	}
+	rt.mu.Unlock()
+	streamMu.Lock()
+	settled = true
+	if res.Usage == nil {
+		res.Usage = lastUsage
+	}
+	res.ToolCallsCount = max(res.ToolCallsCount, toolCalls)
+	streamMu.Unlock()
 
 	sid := sess.ProviderSessionID()
 	if res.ProviderSessionID != "" {
 		sid = res.ProviderSessionID
 	}
 
-	_, _ = e.store.MutateChat(chatID, func(rec *store.ChatRecord) error {
+	_, saveErr := e.store.MutateChat(chatID, func(rec *store.ChatRecord) error {
 		if live, _ := rt.getSession(); sid != "" && live == sess && strings.EqualFold(rec.Backend, chat.Backend) {
 			rec.ProviderSessionID = sid
 			rec.LastProviderBackend = chat.Backend
@@ -559,48 +619,47 @@ func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID,
 		if turnErr == nil {
 			rec.TurnCount++
 		}
+		addTurnUsage(&rec.Usage, res)
 		rec.TotalToolCalls += res.ToolCallsCount
 		return nil
 	})
 
-	if turnErr != nil {
-		if !human && res.Usage == nil && (turnErr == ErrDraining || e.lifetime.Err() != nil) {
-			return &res, turnErr
-		}
-		if _, err := e.store.AppendChatEvent(chatID, "turn_failed", "assistant", map[string]any{
-			"error": turnErr.Error(), "usage": res.Usage,
-		}); err != nil {
-			log.Printf("chat %s: %v", chatID, err)
-		}
-		return &res, turnErr
+	if saveErr != nil {
+		log.Printf("chat %s: save turn: %v", chatID, saveErr)
 	}
+	return &res, meta, turnErr
+}
 
-	_, _ = e.store.AppendChatEvent(chatID, "assistant_message", "assistant", map[string]any{
-		"text":             res.Text,
-		"stop_reason":      res.StopReason,
-		"tool_calls_count": res.ToolCallsCount,
-		"duration_ms":      res.DurationMs,
-		"usage":            res.Usage,
-	})
-	return &res, nil
+func (rt *chatRuntime) interrupt(reason string) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.cancelTurn != nil && rt.cancelReason == "" {
+		rt.cancelReason = reason
+		rt.cancelTurn()
+	}
 }
 
 // CancelChatTurn also covers session startup and workspace acquisition.
 func (e *Engine) CancelChatTurn(_ context.Context, chatID string) error {
+	return e.CancelChatMessage(chatID, "")
+}
+
+// CancelChatMessage accepts an optional expected ID to ignore a stale Stop.
+func (e *Engine) CancelChatMessage(chatID, expected string) error {
 	e.chatsMu.Lock()
 	rt, ok := e.chats[chatID]
 	e.chatsMu.Unlock()
 	if !ok {
 		return nil
 	}
-	// Capture only this turn's context. The session can be reused by the
-	// next turn before cancellation runs. Adapters propagate ctx cancellation.
-	rt.mu.Lock()
-	cancel := rt.cancelTurn
-	rt.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	if expected != "" {
+		rt.queueMu.Lock()
+		defer rt.queueMu.Unlock()
+		if rt.activeID != expected {
+			return nil
+		}
 	}
+	rt.interrupt("user_cancelled")
 	return nil
 }
 
@@ -870,62 +929,18 @@ func (e *Engine) notifyCuratorChat(chatID string, n CuratorNotification) {
 	if chatID == "" || e.lifetime.Err() != nil {
 		return
 	}
-	if _, err := e.store.GetChat(chatID); err != nil {
+	rt := e.getOrCreateChatRuntime(chatID)
+	rt.queueMu.Lock()
+	defer rt.queueMu.Unlock()
+	if _, err := e.store.GetChat(chatID); err != nil || rt.deleting {
 		return
 	}
 	if _, err := e.store.AppendChatEvent(chatID, "curator_run_update", "system", n); err != nil {
 		log.Printf("curator %s: record update: %v", chatID, err)
 		return
 	}
-	rt := e.getOrCreateChatRuntime(chatID)
-	e.chatsMu.Lock()
-	defer e.chatsMu.Unlock()
-	if e.lifetime.Err() != nil {
-		return
-	}
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
 	rt.pendingNotifications = append(rt.pendingNotifications, n)
-	if !rt.drainerRunning {
-		rt.drainerRunning = true
-		e.wakeupWG.Add(1)
-		go e.drainCuratorWakeups(chatID, rt)
-	}
-}
-
-func (e *Engine) drainCuratorWakeups(chatID string, rt *chatRuntime) {
-	defer e.wakeupWG.Done()
-	for {
-		rt.turnMu.Lock()
-		rt.mu.Lock()
-		batch := rt.pendingNotifications
-		rt.pendingNotifications = nil
-		limited := rt.autoWakeupsSinceUser >= 8
-		if len(batch) == 0 || limited || e.lifetime.Err() != nil {
-			rt.drainerRunning = false
-			rt.mu.Unlock()
-			if len(batch) > 0 && limited && e.lifetime.Err() == nil {
-				if _, err := e.store.AppendChatEvent(chatID, "system_notice", "system", map[string]string{"text": "После 8 автоматических ходов Куратор ждёт сообщения пользователя."}); err != nil {
-					log.Printf("curator %s: %v", chatID, err)
-				}
-			}
-			rt.turnMu.Unlock()
-			return
-		}
-		rt.autoWakeupsSinceUser++
-		rt.mu.Unlock()
-
-		var res *adapter.TurnResult
-		data, err := json.Marshal(batch)
-		if err == nil {
-			prompt := "[Уведомление Harness о запущенных командах]\n" + string(data)
-			res, err = e.runChatTurnLocked(e.lifetime, rt, chatID, prompt, false)
-		}
-		if res == nil && err != nil && err != ErrDraining && e.lifetime.Err() == nil {
-			if _, writeErr := e.store.AppendChatEvent(chatID, "turn_failed", "assistant", map[string]string{"error": err.Error()}); writeErr != nil {
-				log.Printf("curator %s: %v", chatID, writeErr)
-			}
-		}
-		rt.turnMu.Unlock()
-	}
+	rt.mu.Unlock()
+	e.startChatExecutor(chatID, rt, false)
 }

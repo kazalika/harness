@@ -200,7 +200,7 @@ func TestStreamableHTTPMCPProtocolAndRBAC(t *testing.T) {
 			}
 			names[name] = true
 		}
-		for _, name := range []string{"meta_list_entities", "meta_get_entity", "meta_delete_entity", "meta_validate", "meta_upsert_entity", "run_start", "run_list", "run_inspect", "run_read_artifact", "run_send", "run_control", "run_wait"} {
+		for _, name := range []string{"meta_model_insights", "meta_upsert_model_note", "meta_list_entities", "meta_get_entity", "meta_delete_entity", "meta_validate", "meta_upsert_entity", "run_start", "run_list", "run_inspect", "run_read_artifact", "run_send", "run_control", "run_wait"} {
 			allowed := tc.meta
 			if strings.HasPrefix(name, "run_") {
 				allowed = tc.runs

@@ -1321,11 +1321,14 @@ type codexJSONLItem struct {
 	Name        string          `json:"name,omitempty"`
 	Command     string          `json:"command,omitempty"`
 	Query       string          `json:"query,omitempty"`
-	Arguments   json.RawMessage `json:"arguments,omitempty"`
-	Changes     json.RawMessage `json:"changes,omitempty"`
-	Status      string          `json:"status,omitempty"`
-	ExitCode    *int            `json:"exit_code,omitempty"`
-	Error       json.RawMessage `json:"error,omitempty"`
+	Arguments        json.RawMessage `json:"arguments,omitempty"`
+	Changes          json.RawMessage `json:"changes,omitempty"`
+	Status           string          `json:"status,omitempty"`
+	ExitCode         *int            `json:"exit_code,omitempty"`
+	AggregatedOutput string          `json:"aggregated_output,omitempty"`
+	Output           string          `json:"output,omitempty"`
+	Result           json.RawMessage `json:"result,omitempty"`
+	Error            json.RawMessage `json:"error,omitempty"`
 	Message     string          `json:"message,omitempty"`
 	Severity    string          `json:"severity,omitempty"`
 }
@@ -1498,7 +1501,7 @@ func (st *codexTurnStreamState) processItemEvent(evType string, item *codexJSONL
 			toolName = "mcp_tool_call"
 		}
 		status := normalizeCodexToolStatus(evType, item.Status, item.ExitCode, item.Error)
-		st.emitToolItem(itemID, toolName, "mcp", toolName, status, item.Arguments)
+		st.emitToolItem(itemID, toolName, "mcp", toolName, status, item.Arguments, extractCodexToolResult(item))
 
 	case "command_execution":
 		var args json.RawMessage
@@ -1506,11 +1509,11 @@ func (st *codexTurnStreamState) processItemEvent(evType string, item *codexJSONL
 			args = marshalSingleStringJSONObject(`{"command":`, item.Command)
 		}
 		status := normalizeCodexToolStatus(evType, item.Status, item.ExitCode, item.Error)
-		st.emitToolItem(itemID, "command_execution", "execute", item.Command, status, args)
+		st.emitToolItem(itemID, "command_execution", "execute", item.Command, status, args, extractCodexToolResult(item))
 
 	case "file_change":
 		status := normalizeCodexToolStatus(evType, item.Status, item.ExitCode, item.Error)
-		st.emitToolItem(itemID, "file_change", "edit", "file_change", status, item.Changes)
+		st.emitToolItem(itemID, "file_change", "edit", "file_change", status, item.Changes, nil)
 
 	case "tool_call", "dynamic_tool_call":
 		toolName := strings.TrimSpace(item.Tool)
@@ -1521,7 +1524,7 @@ func (st *codexTurnStreamState) processItemEvent(evType string, item *codexJSONL
 			toolName = item.Type
 		}
 		status := normalizeCodexToolStatus(evType, item.Status, item.ExitCode, item.Error)
-		st.emitToolItem(itemID, toolName, "execute", toolName, status, item.Arguments)
+		st.emitToolItem(itemID, toolName, "execute", toolName, status, item.Arguments, extractCodexToolResult(item))
 
 	case "web_search":
 		var args json.RawMessage
@@ -1529,7 +1532,7 @@ func (st *codexTurnStreamState) processItemEvent(evType string, item *codexJSONL
 			args = marshalSingleStringJSONObject(`{"query":`, item.Query)
 		}
 		status := normalizeCodexToolStatus(evType, item.Status, item.ExitCode, item.Error)
-		st.emitToolItem(itemID, "web_search", "search", item.Query, status, args)
+		st.emitToolItem(itemID, "web_search", "search", item.Query, status, args, nil)
 
 	case "error":
 		// Ignore non-fatal warnings (e.g. model change warning on `codex exec resume -m <new_model>`).
@@ -1575,6 +1578,7 @@ func marshalSingleStringJSONObject(prefix, val string) json.RawMessage {
 func (st *codexTurnStreamState) emitToolItem(
 	itemID, toolName, toolKind, title, status string,
 	args json.RawMessage,
+	toolResult *ToolOutputChunk,
 ) {
 	tcID := itemID
 	if tcID == "" {
@@ -1596,6 +1600,7 @@ func (st *codexTurnStreamState) emitToolItem(
 			ToolKind:   toolKind,
 			Title:      title,
 			ToolArgs:   args,
+			ToolResult: toolResult,
 		})
 		return
 	}
@@ -1608,6 +1613,7 @@ func (st *codexTurnStreamState) emitToolItem(
 		ToolKind:   toolKind,
 		Title:      title,
 		ToolArgs:   args,
+		ToolResult: toolResult,
 	})
 }
 

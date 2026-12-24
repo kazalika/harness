@@ -8,15 +8,7 @@ import (
 )
 
 func (ag *agentRuntime) addUsage(res adapter.TurnResult) {
-	ag.usage.DurationMs += res.DurationMs
-	if u := res.Usage; u != nil {
-		ag.usage.InputTokens += u.InputTokens
-		ag.usage.CachedReadTokens += u.CachedReadTokens
-		ag.usage.CachedWriteTokens += u.CachedWriteTokens
-		ag.usage.OutputTokens += u.OutputTokens
-		ag.usage.ThoughtTokens += u.ThoughtTokens
-		ag.usage.TotalTokens += u.TotalTokens
-	}
+	addTurnUsage(&ag.usage, res)
 }
 
 func (rt *runRuntime) snapshotAgentLocked(ag *agentRuntime) store.AgentStateSnapshot {

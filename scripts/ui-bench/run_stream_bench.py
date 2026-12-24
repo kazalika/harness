@@ -76,9 +76,9 @@ def check_jump(page):
     assert jump.is_hidden()
     scroll(threshold + 1)
     assert jump.is_visible()
-    clearance = feed.evaluate("""f => f.getBoundingClientRect().bottom -
-        f.nextElementSibling.firstElementChild.getBoundingClientRect().bottom""")
-    assert clearance >= 10, clearance
+    clearance = feed.evaluate("""f => f.nextElementSibling.firstElementChild.getBoundingClientRect().top -
+        f.getBoundingClientRect().bottom""")
+    assert clearance >= 0, clearance
     jump.click()
     assert jump.is_hidden() and feed.evaluate("f=>f.scrollHeight-f.clientHeight-f.scrollTop <= 1")
     scroll(threshold + 10)

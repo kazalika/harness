@@ -28,6 +28,19 @@ function patchTree(node, next) {
     return;
   }
   if (node.matches('input,textarea')) return;
+  // Markdown owns derived DOM and disclosure state. Preserve unchanged source
+  // across SSE patches, and insert fresh placeholders when the source changes.
+  if (next.matches('.md-codeblock')) {
+    if (node.matches('.md-codeblock') &&
+        node.querySelector('.md-code-lang')?.textContent === next.querySelector('.md-code-lang').textContent &&
+        node.querySelector('pre code')?.textContent === next.querySelector('pre code').textContent) return;
+    node.replaceWith(next);
+    return;
+  }
+  if (next.dataset?.mdPending === 'katex') {
+    if (node.dataset?.tex !== next.dataset.tex) node.replaceWith(next);
+    return;
+  }
   for (const name of node.getAttributeNames()) {
     if (name !== 'open' && !next.hasAttribute(name)) node.removeAttribute(name);
   }
