@@ -7,6 +7,17 @@ export function fragment(html) {
 }
 
 export function patch(node, next) {
+  // Positional patching can reuse a focused SVG group for a different role.
+  const focused = node.matches?.('.canvas') ? node.querySelector('.node:focus') : null;
+  const agent = focused?.dataset.agent;
+  patchTree(node, next);
+  if (agent && (!focused.isConnected || focused.dataset.agent !== agent)) {
+    focused.blur();
+    node.querySelector(`.node[data-agent="${CSS.escape(agent)}"]`)?.focus({preventScroll:true});
+  }
+}
+
+function patchTree(node, next) {
   if (node.isEqualNode(next)) return;
   if (node.nodeName !== next.nodeName || node.namespaceURI !== next.namespaceURI) {
     node.replaceWith(next);
@@ -30,7 +41,7 @@ export function patch(node, next) {
       continue;
     }
     const sibling = child.nextSibling;
-    patch(child,fresh);
+    patchTree(child,fresh);
     child = sibling;
   }
   while (child) {

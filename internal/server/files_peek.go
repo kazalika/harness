@@ -4,18 +4,16 @@ import (
 	"bytes"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-
-	"golang.org/x/sys/unix"
 )
 
 const peekLimit = 256 << 10
 
 func privatePath(path string) bool {
-	for _, name := range strings.Split(strings.ToLower(path), "/") {
+	norm := strings.ReplaceAll(filepath.ToSlash(strings.ToLower(path)), "\\", "/")
+	for _, name := range strings.Split(norm, "/") {
 		switch name {
 		case ".git", ".ssh", ".gnupg", ".env", "local.env", "local.yaml", "session.token", "auth.token", ".netrc", ".npmrc", ".pypirc":
 			return true
@@ -29,30 +27,6 @@ func privatePath(path string) bool {
 		}
 	}
 	return false
-}
-
-// Walk the canonical absolute path from / using pinned directory descriptors.
-// A symlink inserted after EvalSymlinks must never redirect the open.
-func openCanonical(path string) (*os.File, error) {
-	const flags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
-	fd, err := unix.Open("/", flags|unix.O_DIRECTORY, 0)
-	if err != nil {
-		return nil, err
-	}
-	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
-	for i, part := range parts {
-		mode := flags
-		if i < len(parts)-1 {
-			mode |= unix.O_DIRECTORY
-		}
-		next, err := unix.Openat(fd, part, mode, 0)
-		unix.Close(fd)
-		if err != nil {
-			return nil, err
-		}
-		fd = next
-	}
-	return os.NewFile(uintptr(fd), path), nil
 }
 
 func localPath(root, path string) bool {

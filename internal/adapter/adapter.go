@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"time"
 )
@@ -160,6 +161,16 @@ const (
 	StreamTurnCompleted       StreamEventType = "turn_completed"
 )
 
+// ToolOutputChunk is an additive, bounded architectural seam for streaming or
+// completed tool command stdout/stderr and exit codes (Future Feature #7).
+// Leaving StreamEvent.ToolResult nil preserves 100% wire compatibility.
+type ToolOutputChunk struct {
+	Output    string `json:"output,omitempty"`
+	Stream    string `json:"stream,omitempty"` // "stdout" | "stderr" | "combined"
+	ExitCode  *int   `json:"exit_code,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
+
 // StreamEvent carries incremental output, tool status, or permission prompts from a turn.
 type StreamEvent struct {
 	Type              StreamEventType    `json:"type"`
@@ -171,6 +182,7 @@ type StreamEvent struct {
 	ToolStatus        string             `json:"tool_status,omitempty"`
 	ToolKind          string             `json:"tool_kind,omitempty"`
 	ToolArgs          json.RawMessage    `json:"tool_args,omitempty"`
+	ToolResult        *ToolOutputChunk   `json:"tool_result,omitempty"`
 	Permission        *PermissionRequest `json:"permission,omitempty"`
 	PermissionAllowed *bool              `json:"permission_allowed,omitempty"`
 	ContextUsed       int64              `json:"context_used,omitempty"`
@@ -284,4 +296,49 @@ func (q *QuotaSnapshot) MinRemainingPctForModel(model string) float64 {
 func (c SessionConfig) writeDirs() []string {
 	dirs := append([]string(nil), c.ExtraWriteDirs...)
 	return append(dirs, c.AdditionalDirs...)
+}
+
+// resolveDefaultFallbackBinary checks OS-appropriate user-local CLI locations
+// when the bare default binary name is not in the daemon's PATH.
+func resolveDefaultFallbackBinary(bin, defaultName string) (string, bool) {
+	if !strings.EqualFold(bin, defaultName) && !strings.EqualFold(bin, defaultName+".exe") {
+		return "", false
+	}
+	home, _ := os.UserHomeDir()
+	for _, cand := range fallbackBinaryCandidates(home, defaultName) {
+		if fi, err := os.Stat(cand); err == nil && isExecutableFile(fi) {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
+// CLIInstallOrigin describes how a backend CLI binary was installed so future
+// CLI update workflows (Future Feature #2) can choose a safe upgrade mechanism
+// or surface package-manager instructions without mutating system-managed binaries.
+type CLIInstallOrigin string
+
+const (
+	CLIOriginUnknown  CLIInstallOrigin = "unknown"
+	CLIOriginNpm      CLIInstallOrigin = "npm"
+	CLIOriginHomebrew CLIInstallOrigin = "homebrew"
+	CLIOriginWinget   CLIInstallOrigin = "winget"
+	CLIOriginDirect   CLIInstallOrigin = "direct"
+)
+
+// CLIInstallInfo describes a detected backend CLI installation.
+type CLIInstallInfo struct {
+	Backend        string           `json:"backend"`
+	BinaryPath     string           `json:"binary_path,omitempty"`
+	ResolvedPath   string           `json:"resolved_path,omitempty"`
+	CurrentVersion string           `json:"current_version,omitempty"`
+	Origin         CLIInstallOrigin `json:"origin"`
+	ManagedBy      string           `json:"managed_by,omitempty"`
+	UpgradeHint    string           `json:"upgrade_hint,omitempty"`
+}
+
+// CLIUpdater is an optional interface that a BackendAdapter may implement to
+// inspect CLI installation provenance and support managed CLI upgrades.
+type CLIUpdater interface {
+	InspectCLI(ctx context.Context) (CLIInstallInfo, error)
 }

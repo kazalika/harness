@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -727,8 +728,9 @@ func TestAgyAdapterReadonlyDoesNotDegradeToDefaultAndLiveSetAutonomy(t *testing.
 
 	// 3. Live SetAutonomy mid-turn while blocked on interactive permission prompt:
 	// Session starts in supervised (mode=default), blocks on CHECK_EXT_PERM, then SetAutonomy("full-access")
-	// auto-approves the pending prompt AND switches ACP mode to "auto" for subsequent turns without prompts!
-	var permReqs int
+	// switches ACP mode to "auto" BEFORE auto-approving the pending prompt so the turn and subsequent turns
+	// run in mode="auto" with zero new prompts!
+	var permReqs atomic.Int64
 	permCh := make(chan PermissionRequest, 2)
 	liveSess, err := agy.StartSession(ctx, SessionConfig{
 		Cwd:                     t.TempDir(),
@@ -738,7 +740,7 @@ func TestAgyAdapterReadonlyDoesNotDegradeToDefaultAndLiveSetAutonomy(t *testing.
 		DisableBuiltinSubagents: true,
 		IsolateGlobalMCP:        true,
 		OnPermissionRequest: func(_ context.Context, req PermissionRequest) {
-			permReqs++
+			permReqs.Add(1)
 			permCh <- req
 		},
 	})
@@ -747,15 +749,19 @@ func TestAgyAdapterReadonlyDoesNotDegradeToDefaultAndLiveSetAutonomy(t *testing.
 	}
 	defer liveSess.Close()
 
+	setAutoErrCh := make(chan error, 1)
 	go func() {
 		<-permCh
 		// Upgrade live session to full-access WITHOUT calling ResolvePermission manually!
-		_ = liveSess.SetAutonomy(context.Background(), NormalizeAutonomyMode("full-access"))
+		setAutoErrCh <- liveSess.SetAutonomy(context.Background(), NormalizeAutonomyMode("full-access"))
 	}()
 
 	resLive1, err := liveSess.PromptTurn(ctx, "CHECK_EXT_PERM", nil)
 	if err != nil {
 		t.Fatalf("PromptTurn 1 during live SetAutonomy: %v", err)
+	}
+	if err := <-setAutoErrCh; err != nil {
+		t.Fatalf("live SetAutonomy: %v", err)
 	}
 	if !strings.Contains(resLive1.Text, "mode=auto") || !strings.Contains(resLive1.Text, "ext=allow") {
 		t.Fatalf("expected live SetAutonomy to switch mode=auto and auto-approve pending perm, got %q", resLive1.Text)
@@ -766,8 +772,8 @@ func TestAgyAdapterReadonlyDoesNotDegradeToDefaultAndLiveSetAutonomy(t *testing.
 	if err != nil {
 		t.Fatalf("PromptTurn 2 after full-access: %v", err)
 	}
-	if permReqs != 1 {
-		t.Fatalf("expected zero new permission prompts after full-access (total=1), got %d", permReqs)
+	if got := permReqs.Load(); got != 1 {
+		t.Fatalf("expected zero new permission prompts after full-access (total=1), got %d", got)
 	}
 	if !strings.Contains(resLive2.Text, "mode=auto") || !strings.Contains(resLive2.Text, "ext=allow") {
 		t.Fatalf("expected mode=auto ext=allow on turn 2, got %q", resLive2.Text)

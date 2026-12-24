@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"harness/internal/adapter"
 	"harness/internal/config"
@@ -244,16 +245,7 @@ func (s *Server) getQuotaSnapshots(
 }
 
 func copyProfileSets(ws *config.Workspace) map[string]map[string]config.ModelProfile {
-	// Read safely after Reload or snapshot
-	out := make(map[string]map[string]config.ModelProfile, len(ws.Harness.ProfileSets))
-	for ps, tiers := range ws.Harness.ProfileSets {
-		tm := make(map[string]config.ModelProfile, len(tiers))
-		for t, prof := range tiers {
-			tm[t] = prof
-		}
-		out[ps] = tm
-	}
-	return out
+	return ws.CopyProfileSets()
 }
 
 func (s *Server) handleSetProfileSet(w http.ResponseWriter, r *http.Request) {
@@ -279,14 +271,14 @@ func (s *Server) handleSetProfileSet(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.EqualFold(strings.TrimSpace(req.Scope), "harness") {
-		hCfg := ws.Harness
+		hCfg := ws.HarnessSnapshot()
 		hCfg.DefaultProfileSet = ps
 		if err := ws.SaveHarnessConfig(hCfg); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		if ws.Local.DefaultProfileSet != "" {
-			lCfg := ws.Local
+		lCfg := ws.LocalSnapshot()
+		if lCfg.DefaultProfileSet != "" {
 			lCfg.DefaultProfileSet = ps
 			if err := ws.SaveLocalConfig(lCfg); err != nil {
 				writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -294,7 +286,7 @@ func (s *Server) handleSetProfileSet(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else {
-		lCfg := ws.Local
+		lCfg := ws.LocalSnapshot()
 		lCfg.DefaultProfileSet = ps
 		if err := ws.SaveLocalConfig(lCfg); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -335,14 +327,14 @@ func (s *Server) handleSetSystemAutonomy(w http.ResponseWriter, r *http.Request)
 
 	ws := s.eng.Workspace()
 	if strings.EqualFold(strings.TrimSpace(req.Scope), "harness") {
-		hCfg := ws.Harness
+		hCfg := ws.HarnessSnapshot()
 		hCfg.DefaultAutonomy = norm
 		if err := ws.SaveHarnessConfig(hCfg); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		if ws.Local.DefaultAutonomy != "" {
-			lCfg := ws.Local
+		lCfg := ws.LocalSnapshot()
+		if lCfg.DefaultAutonomy != "" {
 			lCfg.DefaultAutonomy = norm
 			if err := ws.SaveLocalConfig(lCfg); err != nil {
 				writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -350,7 +342,7 @@ func (s *Server) handleSetSystemAutonomy(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	} else {
-		lCfg := ws.Local
+		lCfg := ws.LocalSnapshot()
 		lCfg.DefaultAutonomy = norm
 		if err := ws.SaveLocalConfig(lCfg); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -851,6 +843,35 @@ func (s *Server) handlePromoteChat(w http.ResponseWriter, r *http.Request) {
 
 // --- Team Runs Handlers ---
 
+// appendDeltaText recognizes the common single-field JSON object. Delegate
+// escapes, invalid UTF-8, whitespace, duplicate keys and extensions to the
+// original decoder so they have exactly the same merge semantics.
+func appendDeltaText(dst *strings.Builder, raw []byte) bool {
+	const prefix, suffix = `{"text":"`, `"}`
+	if len(raw) >= len(prefix)+len(suffix) && string(raw[:len(prefix)]) == prefix && string(raw[len(raw)-len(suffix):]) == suffix {
+		chunk := raw[len(prefix) : len(raw)-len(suffix)]
+		if plainJSONString(chunk) {
+			dst.Write(chunk)
+			return true
+		}
+	}
+	var payload map[string]*string
+	if json.Unmarshal(raw, &payload) != nil || len(payload) != 1 || payload["text"] == nil {
+		return false
+	}
+	dst.WriteString(*payload["text"])
+	return true
+}
+
+func plainJSONString(chunk []byte) bool {
+	for _, c := range chunk {
+		if c < 0x20 || c == '"' || c == '\\' {
+			return false
+		}
+	}
+	return utf8.Valid(chunk)
+}
+
 // compactEvents only joins adjacent plain text chunks. Preserve unfamiliar
 // payloads, agent switches and turn boundaries exactly as recorded.
 func compactEvents(events []store.Event) ([]store.Event, int64) {
@@ -862,8 +883,10 @@ func compactEvents(events []store.Event) ([]store.Event, int64) {
 		if pending.Type == "" {
 			return
 		}
-		// A map of strings always encodes as JSON.
-		pending.Payload, _ = json.Marshal(map[string]string{"text": text.String()})
+		// Keep encoding/json escaping even for plain input such as < and &.
+		pending.Payload, _ = json.Marshal(struct {
+			Text string `json:"text"`
+		}{text.String()})
 		out = append(out, pending)
 		pending = store.Event{}
 		text.Reset()
@@ -874,10 +897,8 @@ func compactEvents(events []store.Event) ([]store.Event, int64) {
 			flush()
 		}
 		if ev.Type == "thought_delta" || ev.Type == "text_delta" {
-			var payload map[string]*string
-			if json.Unmarshal(ev.Payload, &payload) == nil && len(payload) == 1 && payload["text"] != nil {
+			if appendDeltaText(&text, ev.Payload) {
 				pending = ev
-				text.WriteString(*payload["text"])
 				continue
 			}
 			flush()

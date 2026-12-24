@@ -1,25 +1,26 @@
+import {connectChatSSE, connectRunSSE} from './session-streams.js';
 import {fragment, patch} from './views/patch.js';
 import {syncUpgrade, refreshUpgrade, previousView} from './upgrade.js';
-import {contextField, contextPaths, workspacePaths} from './views/context.js';
+import {contextField} from './views/context.js';
 import {roleMetrics} from './views/metrics.js';
-import {saveDrafts, restoreDrafts, draftTarget, submitted} from './views/drafts.js';
-import {attachFeed, follow, isFollowing, scheduleFeed} from './views/stream.js';
-import {picker, replaceOptions, setPickerValue} from './views/picker.js';
-import { sessions, sessionCode, indicator, bindCommands } from './views/navigation.js';
-import { escapeHTML, renderMarkdown } from './markdown.js';
-import { state, effortNames, api, toast, parsePayload, formatDuration, normalizeAutonomyUI, formatAutonomyBadge, getSystemDefaultAutonomy, getActiveProfileTiers, defaultModelForBackend, renderBackendModelOptionsHTML, isTerminalRunStatus } from './api.js';
-import { renderCreateChatForm, renderActiveChatView, updateChatTurn } from './views/chat.js';
-import { renderRunFeed } from './views/runs.js';
-import { schedulePreview, getLibraryList, selectLibraryEntity, starterTemplateForKind, renderLibraryView, kindMeta } from './views/library.js';
-
-import { graph, teamSheet } from './graph.js';
-import { icon } from './icons.js';
-import { builder, roleCard, models, overrides } from './views/role_builder.js';
-
+import {saveDrafts, restoreDrafts, draftTarget} from './views/drafts.js';
+import {attachFeed, isFollowing} from './views/stream.js';
+import {picker, replaceOptions} from './views/picker.js';
+import {sessions, indicator, bindCommands} from './views/navigation.js';
+import {escapeHTML} from './markdown.js';
+import {state, effortNames, api, toast, parsePayload, formatAutonomyBadge} from './api.js';
+import {renderCreateChatForm, renderActiveChatView} from './views/chat.js';
+import {renderRunFeed} from './views/runs.js';
+import {schedulePreview, getLibraryList, renderLibraryView, kindMeta} from './views/library.js';
+import {teamSheet, GraphSummary} from './graph.js';
+import {builder, overrides} from './views/role_builder.js';
 import {renderQuotas} from './views/quotas.js';
 import {stored, remember} from './views/appearance.js';
-import {splitter} from './views/panels.js';
 import {closePeek} from './views/peek.js';
+import {bindSubmissions} from './submissions.js';
+import {bindActions} from './actions.js';
+import {tickRunTimer, renderTeamRoomView, renderRunKPIs, roleSummary,
+  renderArtifacts, renderRunActions, composerLabels, isActivelyExecutingRunStatus} from './views/room.js';
 
 const quotaButton = document.querySelector('#btn-refresh-quota');
 const quotaStatus = document.querySelector('#quota-status');
@@ -28,29 +29,64 @@ let quotaMinutes = 0;
 let lastQuotaAttempt = null;
 state.traffic=new Map();
 let globalES = null;
-let chatES = null;
-let runES = null;
+let session = new AbortController();
+let connected = false;
 
+let artifactGeneration = 0;
 function closeSessionStreams() {
-  chatES?.close();
-  runES?.close();
-  chatES = runES = null;
+  artifactGeneration++;
+  session.abort();
+  session = new AbortController();
+  connected = false;
 }
 
 const unattendedHint = 'Автономный режим (для ночных запусков): внешние запросы разрешений отклоняются автоматически, агенты принимают решения без ожидания вашего ответа.';
 
-let refreshDebounceId = null;
+let refreshDebounceId = null, refreshPending = false;
+let catalogDirty = false, dirtyRuns = new Set();
+
+async function refreshLists() {
+  const catalog = catalogDirty, runs = dirtyRuns;
+  catalogDirty = false;
+  dirtyRuns = new Set();
+  refreshPending = false;
+  try {
+    if (catalog) await loadCatalog();
+    await Promise.all([loadChatsList(), loadRunsList()]);
+    renderSidebar();
+    if (runs.size && state.tab === 'chats' && !state.creatingChat && state.activeChat &&
+        state.chatEvents.some(x => ['chat_spawned_run','chat_promoted_to_team'].includes(x.type)
+          && runs.has(parsePayload(x).run_id))) renderMainStage();
+  } finally {
+    refreshDebounceId = refreshPending ? setTimeout(refreshLists, 220) : null;
+  }
+}
 
 // --- Bootstrap & Global Sync ---
 
 async function init() {
-  bindTopbarEvents();
-  bindDelegatedEvents();
+  const navigation = {
+    selectChat, selectRun, loadChatsList, loadRunsList, renderAll, renderMainStage,
+    currentSession: () => session,
+  };
+  bindActions({
+    ...navigation,
+    closeSessionStreams, renderSidebar, refreshQuota, setMode, expandGoal,
+    previewLaunch, openPromoteModal, openArtifact, loadCatalog,
+    isConnected: () => connected,
+    saveQuotaInterval(value) {
+      setQuotaInterval(value);
+      remember('quota.auto', String(quotaMinutes));
+    },
+  });
+  bindSubmissions(navigation);
   bindCommands({
     openRun: selectRun,
     openChat: selectChat,
     async openFile(id, name) {
-      if (state.activeRunId !== id || state.tab !== 'runs' || state.creatingRun) await selectRun(id);
+      if (state.activeRunId !== id || state.tab !== 'runs' || state.creatingRun || !connected) {
+        if (!await selectRun(id)) return;
+      }
       if (state.activeRun?.id === id && state.tab === 'runs') openArtifact(name);
     }
   });
@@ -242,9 +278,11 @@ function connectGlobalSSE() {
       const card=document.querySelector(`[data-spawned-run="${CSS.escape(ev.target_id)}"]`);
       const run=state.runs.find(r=>r.id===ev.target_id);
       if (card && run) {
-        const recent=state.traffic.get(run.id)||[];
-        recent.push(ev);
-        state.traffic.set(run.id,recent);
+        const recent = state.traffic.get(run.id) || new GraphSummary();
+        recent.append(ev);
+        state.traffic.delete(run.id);
+        state.traffic.set(run.id, recent);
+        if (state.traffic.size > 64) state.traffic.delete(state.traffic.keys().next().value);
         card.querySelector('.mini-sheet').innerHTML=teamSheet(state.catalog.teams.find(t=>t.id===run.team_id),run,recent,null,true);
       }
     }
@@ -257,23 +295,11 @@ function connectGlobalSSE() {
       'autonomy_updated', 'meta_entity_upserted', 'meta_entity_deleted',
     ]);
     if (importantTypes.has(ev.type)) {
-      clearTimeout(refreshDebounceId);
-      refreshDebounceId = setTimeout(async () => {
-        if (ev.type === 'meta_entity_upserted' || ev.type === 'meta_entity_deleted') {
-          await loadCatalog();
-        }
-        await Promise.all([loadChatsList(), loadRunsList()]);
-        renderSidebar();
-        if (state.tab === 'chats' && !state.creatingChat && state.activeChat && ev.scope === 'run') {
-          const referencesRun = state.chatEvents.some((x) => {
-            if (x.type !== 'chat_spawned_run' && x.type !== 'chat_promoted_to_team') return false;
-            return parsePayload(x).run_id === ev.target_id;
-          });
-          if (referencesRun) {
-            renderMainStage();
-          }
-        }
-      }, 220);
+      refreshPending = true;
+      catalogDirty ||= ev.type === 'meta_entity_upserted' || ev.type === 'meta_entity_deleted';
+      if (ev.scope === 'run') dirtyRuns.add(ev.target_id);
+      // Fixed window from the first event. Serialize refreshes on slow disks.
+      if (!refreshDebounceId) refreshDebounceId = setTimeout(refreshLists, 220);
     }
   };
 }
@@ -434,6 +460,7 @@ function renderStageContent() {
     } else {
       const config = stage.querySelector('#configure');
       const canvas = stage.querySelector('.canvas');
+      const canvasOffset = [canvas?.scrollLeft || 0, canvas?.scrollTop || 0];
       const sheetTop = stage.querySelector('.room-sheet')?.scrollTop || 0;
       const replies = stage.querySelectorAll('.ask-reply-input');
       const openPicker = stage.querySelector('.pick[aria-expanded=true]')?.parentElement;
@@ -459,6 +486,8 @@ function renderStageContent() {
       if (sameRun && canvas && canvas.innerHTML === room.querySelector('.canvas')?.innerHTML) {
         room.querySelector('.canvas').replaceWith(canvas);
       }
+
+      if (sameRun) room.querySelector('.canvas')?.scrollTo(...canvasOffset);
 
       // Keep local edits and scroll positions while SSE updates the run snapshot.
       if (sameRun && config?.querySelector('[data-role]')?.dataset.role === state.runAgentFilter) {
@@ -529,75 +558,26 @@ async function selectChat(chatId) {
   saveDrafts();
   chatBoards.clear();
   closeSessionStreams();
+  const generation = session;
   state.tab = state.sidebarTab = 'chats';
   state.creatingChat = false;
   state.activeChatId = chatId;
   try {
-    const detail = await api(`/api/chats/${encodeURIComponent(chatId)}`);
-    if (state.tab !== 'chats' || state.activeChatId !== chatId) return;
+    const detail = await api(`/api/chats/${encodeURIComponent(chatId)}`, {signal:session.signal});
+    if (generation !== session || state.tab !== 'chats' || state.activeChatId !== chatId) return;
     state.activeChat = detail;
     state.chatEvents = detail.events || [];
     state.chatGenerating = Boolean(detail.active);
     renderAll();
 
     const maxSeq = detail.last_seq ?? state.chatEvents.at(-1)?.seq ?? 0;
-    connectChatSSE(chatId, maxSeq);
+    connectChatSSE(chatId, maxSeq, session.signal, {
+      renderSidebar, renderMainStage, loadChatsList, loadRunsList, loadCatalog,
+    });
+    connected = true;
   } catch (err) {
-    toast(`Не удалось открыть чат: ${err.message}`);
+    if (generation === session) toast(`Не удалось открыть чат: ${err.message}`);
   }
-}
-
-function connectChatSSE(chatId, afterSeq) {
-  if (chatES) chatES.close();
-  chatES = new EventSource(`/api/chats/${encodeURIComponent(chatId)}/events?after_seq=${afterSeq}`);
-  chatES.onmessage = (e) => {
-    if (state.activeChatId !== chatId) return;
-    let ev = null;
-    try { ev = JSON.parse(e.data); } catch { return; }
-    if (!ev) return;
-
-    if (!(ev.seq > afterSeq)) return;
-    afterSeq = ev.seq;
-    state.chatEvents.push(ev);
-
-    if (ev.type === 'user_message' || ev.type === 'thought_delta' || ev.type === 'text_delta' || ev.type === 'tool_call') {
-      if (!state.chatGenerating) {state.chatGenerating = true;renderSidebar();}
-    }
-    if (ev.type === 'assistant_message' || ev.type === 'turn_failed') {
-      state.chatGenerating = false;
-      loadChatsList().then(renderSidebar);
-    }
-    if (ev.type === 'session_info') {
-      const p = parsePayload(ev);
-      if (p.title && state.activeChat) {
-        state.activeChat.title = p.title;
-        loadChatsList().then(renderSidebar);
-      }
-    }
-    if (ev.type === 'autonomy_updated') {
-      const p = parsePayload(ev);
-      if (p.autonomy && state.activeChat) {
-        state.activeChat.autonomy = p.autonomy;
-      }
-    }
-    if (ev.type === 'chat_spawned_run' || ev.type === 'curator_run_update') {
-      loadRunsList().then(() => {
-        renderSidebar();
-        if (state.tab === 'chats' && !state.creatingChat && state.activeChatId === chatId) {
-          renderMainStage();
-        }
-      });
-    }
-    if (ev.type === 'meta_entity_upserted' || ev.type === 'meta_entity_deleted') {
-      loadCatalog();
-    }
-
-    if (state.tab === 'chats' && !state.creatingChat) {
-      if (['thought_delta','text_delta','tool_call','tool_call_update'].includes(ev.type)) {
-        scheduleFeed(updateChatTurn);
-      } else if (ev.type !== 'usage_update') renderMainStage();
-    }
-  };
 }
 
 function openPromoteModal() {
@@ -737,14 +717,15 @@ function previewLaunch() {
 async function selectRun(runId) {
   saveDrafts();
   closeSessionStreams();
+  const generation = session;
   state.tab = state.sidebarTab = 'runs';
   Object.assign(state,{creatingRun:false, mode:['graph','stream','artifacts'].includes(stored('mode'))?stored('mode'):'split', prevMode:'split', artWide:false, expanded:false, configure:false});
   state.activeRunId = runId;
   state.runAgentFilter = 'all';
   state.runMsgTarget = draftTarget(runId) || '';
   try {
-    const detail = await api(`/api/runs/${encodeURIComponent(runId)}`);
-    if (state.tab !== 'runs' || state.activeRunId !== runId) return;
+    const detail = await api(`/api/runs/${encodeURIComponent(runId)}`, {signal:session.signal});
+    if (generation !== session || state.tab !== 'runs' || state.activeRunId !== runId) return;
     state.activeRun = detail;
     state.runArtifacts = detail.artifacts || [];
     state.runEvents = detail.events || [];
@@ -759,21 +740,17 @@ async function selectRun(runId) {
       state.selectedArtifact = null;
     }
 
-    if (state.activeRun !== detail || state.tab !== 'runs' || state.activeRunId !== runId || state.creatingRun) return;
+    if (generation !== session || state.activeRun !== detail || state.tab !== 'runs' || state.activeRunId !== runId || state.creatingRun) return;
     renderAll();
-    connectRunSSE(runId, detail.last_seq ?? state.runEvents.at(-1)?.seq ?? 0);
+    connectRunSSE(runId, detail.last_seq ?? state.runEvents.at(-1)?.seq ?? 0, session.signal, {
+      updateRoomStatus, updateRoomMetrics, paintRunFeed, loadArtifactContent,
+    });
+    connected = true;
+    return true;
   } catch (err) {
-    toast(`Не удалось открыть запуск: ${err.message}`);
+    if (generation === session) toast(`Не удалось открыть запуск: ${err.message}`);
   }
 }
-
-const syncRunTypes = new Set([
-  'run_started', 'run_continued', 'run_waiting_user', 'user_message', 'agent_hibernated', 'agent_resumed',
-  'turn_started', 'turn_completed', 'turn_cancelled_or_failed',
-  'permission_requested', 'permission_resolved', 'agent_asked_user',
-  'artifact_updated', 'member_updated', 'autonomy_updated', 'run_wrapping_up', 'run_paused', 'run_resumed',
-  'run_completed', 'run_failed', 'run_stopped',
-]);
 
 function paintRunFeed(feed) {
   if (!feed) return;
@@ -823,125 +800,11 @@ function updateRoomStatus(stage) {
   }
 }
 
-function connectRunSSE(runId, lastSeq) {
-  runES?.close();
-  const path = '/api/runs/' + encodeURIComponent(runId);
-  const source = runES = new EventSource(path+'/events?after_seq='+lastSeq);
-  const active = () => runES === source && state.activeRunId === runId;
-  let frame, statusDirty = false, historyDirty = false, metricsDirty = false;
-
-  function scheduleRoom(status, history) {
-    if (state.tab !== 'runs' || state.creatingRun) return;
-    statusDirty ||= status;
-    historyDirty ||= history;
-    if (frame) return;
-    frame = requestAnimationFrame(()=>{
-      frame = null;
-      if (!active()) return;
-      const stage = document.getElementById('main-stage');
-      if (stage.querySelector('.run-cockpit')?.dataset.id !== runId) return;
-      if (statusDirty) updateRoomStatus(stage);
-      if (metricsDirty || statusDirty) updateRoomMetrics(stage);
-      const canvas = stage.querySelector('.canvas');
-      if (canvas) {
-        const team = state.catalog.teams.find(t=>t.id === state.activeRun.team_id);
-        patch(canvas,fragment(graph(state.activeRun,team,state.runEvents,state.runAgentFilter)));
-      }
-      if (historyDirty) paintRunFeed(stage.querySelector('.team-history'));
-      statusDirty = historyDirty = metricsDirty = false;
-    });
-  }
-
-  let syncing = false, pending = false;
-  function scheduleRunSync() {
-    if (syncing) {
-      pending = true;
-      return;
-    }
-    syncing = true;
-    setTimeout(async ()=>{
-      if (!active()) return;
-      pending = false;
-      try {
-        const latest = await api(path+'?events=0');
-        if (!active()) return;
-        mergeToolCounts(latest);
-        state.activeRun = latest;
-        state.runArtifacts = latest.artifacts || [];
-        const selected = state.runArtifacts.find(a=>a.name === state.selectedArtifactName) || state.runArtifacts[0];
-        if (selected && (selected.name !== state.selectedArtifact?.name || selected.revision !== state.selectedArtifact?.revision)) {
-          await loadArtifactContent(runId,selected.name,false);
-          if (!active()) return;
-        }
-        scheduleRoom(true,true);
-        if (document.getElementById('run-feed-stream')) scheduleFeed(paintRunFeed);
-      } catch (err) {
-        if (active()) toast('Не удалось обновить запуск: '+err.message);
-      } finally {
-        syncing = false;
-        if (active() && pending) scheduleRunSync();
-      }
-    },200);
-  }
-
-  // Count actual calls, never their progress updates. A snapshot can already
-  // include a call queued for SSE delivery, so use the journal as a lower bound.
-  const tools = new Map();
-  const calls = new Map();
-  let totalCalls = 0;
-  function recordCall(ev) {
-    totalCalls++;
-    calls.set(ev.agent_id,(calls.get(ev.agent_id) || 0) + 1);
-    tools.set(ev.agent_id,parsePayload(ev).tool_call_id);
-  }
-  function mergeToolCounts(run) {
-    if (run.metrics) run.metrics.total_tool_calls = Math.max(run.metrics.total_tool_calls || 0,totalCalls);
-    for (const [id,count] of calls) {
-      const agent = run.agents?.[id];
-      if (agent) agent.tool_calls = Math.max(agent.tool_calls || 0,count);
-    }
-  }
-  for (const ev of state.runEvents) if (ev.type === 'tool_call') recordCall(ev);
-  source.onmessage = e => {
-    if (!active()) return;
-    let ev;
-    try { ev = JSON.parse(e.data); } catch { return; }
-    if (!ev || !(ev.seq > lastSeq)) return;
-    lastSeq = ev.seq;
-    state.runEvents.push(ev);
-
-    const delta = ev.type === 'thought_delta' || ev.type === 'text_delta';
-    const tool = ev.type === 'tool_call' || ev.type === 'tool_call_update';
-    if (tool) {
-      const agent = state.activeRun.agents?.[ev.agent_id];
-      const p = parsePayload(ev);
-      if (ev.type === 'tool_call') {
-        recordCall(ev);
-        mergeToolCounts(state.activeRun);
-        metricsDirty = true;
-      }
-      if (agent && (!tools.has(ev.agent_id) || tools.get(ev.agent_id) === p.tool_call_id)) {
-        const done = ['completed','failed','cancelled'].includes(p.tool_status);
-        agent.current_tool = done ? '' : p.tool_name || agent.current_tool;
-        agent.status = done ? 'thinking' : 'tool';
-      }
-    }
-    if (syncRunTypes.has(ev.type)) scheduleRunSync();
-    if (delta || tool) {
-      if (state.runAgentFilter === ev.agent_id && document.getElementById('run-feed-stream')) scheduleFeed(paintRunFeed);
-      if (tool) scheduleRoom(false,false);
-      return;
-    }
-    if (ev.type === 'usage_update') return;
-    if (document.getElementById('run-feed-stream')) scheduleFeed(paintRunFeed);
-    scheduleRoom(false,true);
-  };
-}
-
 async function loadArtifactContent(runId, name, rerender = true) {
+  const request = ++artifactGeneration;
   state.selectedArtifactName = name;
-  const artifact = await api(`/api/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(name)}`).catch(() => null);
-  if (state.activeRunId !== runId || state.selectedArtifactName !== name) return;
+  const artifact = await api(`/api/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(name)}`, {signal:session.signal}).catch(() => null);
+  if (request !== artifactGeneration || state.activeRunId !== runId || state.selectedArtifactName !== name) return;
   state.selectedArtifact = artifact;
   if (rerender) renderMainStage();
 }
@@ -957,1007 +820,6 @@ function openArtifact(name) {
   setMode('artifacts');
   if (state.selectedArtifact?.name === name && state.selectedArtifactName === name) renderMainStage();
   else loadArtifactContent(state.activeRunId, name);
-}
-
-function isActivelyExecutingRunStatus(st) {
-  return st === 'running' || st === 'wrapping_up';
-}
-
-function computeRunElapsedMs(run) {
-  if (!run) return 0;
-  const baseMs = Number((run.metrics && run.metrics.wall_time_ms) || 0);
-  if (!isActivelyExecutingRunStatus(run.status)) {
-    if (baseMs > 0) return baseMs;
-    if (run.completed_at && run.started_at) {
-      return Math.max(0, new Date(run.completed_at).getTime() - new Date(run.started_at).getTime());
-    }
-    return 0;
-  }
-  const anchor = run.updated_at || run.started_at;
-  if (anchor) {
-    return baseMs + Math.max(0, Date.now() - new Date(anchor).getTime());
-  }
-  return baseMs;
-}
-
-function tickRunTimer() {
-  if (state.tab !== 'runs' || state.creatingRun || !state.activeRun) return;
-  if (!isActivelyExecutingRunStatus(state.activeRun.status)) return;
-  const el = document.getElementById('run-elapsed-timer');
-  if (el) {
-    el.textContent = formatDuration(computeRunElapsedMs(state.activeRun));
-  }
-}
-
-function composerLabels(r) {
-  const isActivelyRunning = isActivelyExecutingRunStatus(r.status);
-  const composerPlaceholder = isActivelyRunning
-    ? 'Написать @участнику команды (Enter — отправить, Shift+Enter — новая строка)…'
-    : 'Дать команде следующую задачу или задать вопрос @участнику (память и артефакты сохранены)…';
-  // The ready / waiting_user state accepts follow-ups without starting a new run.
-  const composerBtnLabel = isActivelyRunning ? 'Отправить' : 'Продолжить';
-  const placeholder = r.status === 'waiting_user' ? 'Ответить команде…' : 'Сообщение…';
-  return {composerPlaceholder,composerBtnLabel,placeholder};
-}
-
-function renderRunComposer(r, memberIds, isActivelyRunning) {
-  const defaultTarget = (state.runMsgTarget && memberIds.includes(state.runMsgTarget))
-    ? state.runMsgTarget
-    : (state.runAgentFilter !== 'all' && memberIds.includes(state.runAgentFilter) ? state.runAgentFilter : r.entry_agent_id);
-  const {composerPlaceholder,composerBtnLabel,placeholder} = composerLabels(r);
-  return `
-        <form id="form-send-run-msg" class="run-composer">
-          ${picker(`id="run-msg-target" class="select-sm" title="Получатель в команде"`, `${memberIds.map((id) => `<option value="${escapeHTML(id)}" ${defaultTarget === id ? 'selected' : ''}>@${escapeHTML(id)}${id === r.entry_agent_id ? ' (вход)' : ''}</option>`).join('')}`, `Получатель в команде`)}
-          <textarea id="run-msg-input" rows="1" placeholder="${placeholder}" title="${escapeHTML(composerPlaceholder)}"></textarea>
-          <label class="interrupt-label ${!isActivelyRunning ? 'disabled' : ''}" title="Прервать текущий ход выбранного агента и доставить сообщение немедленно с высоким приоритетом">
-            <input id="run-msg-interrupt" type="checkbox" ${!isActivelyRunning ? 'disabled' : ''}>
-            <span>Прервать</span>
-          </label>
-          <button type="submit" class="btn btn-sm btn-primary">${composerBtnLabel} ${icon("send")}</button>
-        </form>
-  `;
-}
-
-function renderRunActions(r) {
-  const isTerminal = isTerminalRunStatus(r.status);
-  const isPaused = r.status === 'paused' || r.status === 'paused_quota' || r.status === 'paused_interrupted';
-  const runAutonomy = normalizeAutonomyUI(r.autonomy || 'workspace-auto');
-  const isActivelyRunning = isActivelyExecutingRunStatus(r.status);
-  return `<div class="run-actions">
-          ${picker(`id="live-run-autonomy" class="select-sm" aria-label="Доступ команды" title="Переключить режим доступа для всех ролей"`, `${runAutonomy === 'mixed' ? `<option value="mixed" selected disabled>По ролям (смешанный)</option>` : ''}
-            <option value="full-auto" ${runAutonomy === 'full-auto' ? 'selected' : ''}>Полный доступ (всем)</option>
-            <option value="workspace-auto" ${runAutonomy === 'workspace-auto' ? 'selected' : ''}>Рабочая папка (всем)</option>
-            <option value="supervised" ${runAutonomy === 'supervised' ? 'selected' : ''}>С подтверждением (всем)</option>`, `Переключить режим доступа для всех ролей`)}
-          ${[[isActivelyRunning,'pause','Пауза'],[isPaused,'resume','Продолжить'],
-            [r.status === 'running','wrapup','Итог'],[!isTerminal,'stop','Стоп']]
-            .filter(([enabled]) => enabled).map(([,op,label]) =>
-              `<button class="btn btn-sm" data-action="run-ctrl" data-op="${op}" aria-label="${label}" title="${label}${op === 'wrapup' ? ' — остановить второстепенных агентов и запросить финальный отчёт' : ''}">${icon(op)} ${label}</button>`).join('')}
-      </div>`;
-}
-
-function renderRunKPIs(r) {
-  return `<div class="run-kpis">
-        <span>${icon('clock')} <strong id="run-elapsed-timer">${escapeHTML(formatDuration(computeRunElapsedMs(r)))}</strong></span>
-        <span><strong>${Number(r.metrics?.total_turns || 0)}</strong> ходов</span>
-        <span ${state.roomMetrics?"":"hidden"}><strong>${Number(r.metrics?.total_tool_calls || 0)}</strong> вызовов</span>
-        <span ${state.roomMetrics?"":"hidden"}><strong>${Number(r.metrics?.total_tokens || 0).toLocaleString('ru-RU')}</strong> токенов</span>
-      </div>`;
-}
-
-function roleSummary(selectedAgentSnap) {
-  return `<small>${escapeHTML(selectedAgentSnap.persona_id)} · ${Number(selectedAgentSnap.turns_completed || 0)} ходов · ${Number(selectedAgentSnap.tool_calls || 0)} вызовов</small>`;
-}
-
-function renderArtifacts(r) {
-  const artifactsListHTML = state.runArtifacts.map(a => `
-    <button class="artifact-chip" aria-pressed="${a.name === state.selectedArtifactName}" data-action="select-artifact"
-      title="${escapeHTML(a.summary || '')}" data-name="${escapeHTML(a.name)}">§
-      <span>${escapeHTML(a.name)} · rev ${Number(a.revision)}
-        <small>@${escapeHTML(a.author || 'team')}${a.summary ? ' · ' + escapeHTML(a.summary) : ''}</small>
-      </span>
-    </button>`).join('');
-
-  let viewerHTML = `<div class="empty-state" style="padding:20px;font-size:12.5px;">${state.runArtifacts.length ? 'Артефакт недоступен' : 'Артефактов на доске пока нет'}</div>`;
-  if (state.selectedArtifact) {
-    const art = state.selectedArtifact;
-    const downloadUrl = `/api/runs/${encodeURIComponent(r.id)}/artifacts/${encodeURIComponent(art.name)}?download=1`;
-    viewerHTML = `
-      <div class="artifact-viewer-toolbar">
-        <span style="font-family:var(--font-mono);font-size:11.5px;font-weight:700;">Рев. ${Number(art.revision)} · @${escapeHTML(art.author || 'team')}</span>
-        <div style="display:flex;gap:4px;">
-          <div class="switch"><button type="button" data-action="artifact-doc" aria-pressed="${!state.artifactRawMode}">Документ</button>
-            <button type="button" data-action="toggle-artifact-raw" aria-pressed="${state.artifactRawMode}">Raw MD</button></div>
-          <button class="btn btn-xs" data-action="wide" title="Развернуть или свернуть документ">${state.artWide?'⤡':'⤢'}</button>
-          <button type="button" class="btn btn-xs" data-action="copy-artifact">Копировать</button>
-          <a class="btn btn-xs" href="${escapeHTML(downloadUrl)}" download="${escapeHTML(art.name)}" style="text-decoration:none;">Скачать</a>
-        </div>
-      </div>
-      <div class="artifact-viewer-body">
-        ${state.artifactRawMode
-          ? `<pre style="margin:0;white-space:pre-wrap;font-family:var(--font-mono);font-size:12px;">${escapeHTML(art.content)}</pre>`
-          : `<div class="md-body">${renderMarkdown(art.content)}</div>`
-        }
-      </div>
-    `;
-  }
-
-  return `<section class="artifacts-pane">
-        <div class="artifacts-hdr"><div class="artifacts-tabs">${artifactsListHTML}</div>
-          <button data-action="close-artifacts" aria-label="Закрыть артефакты" title="Закрыть артефакты">${icon('close')}</button></div>
-        ${viewerHTML}</section>`;
-}
-
-function renderTeamRoomView() {
-  const r = state.activeRun;
-  const teamDef = state.catalog.teams.find((t) => t.id === r.team_id);
-
-  const agentsMap = r.agents || {};
-  const memberIds = [...new Set([
-    ...(teamDef?.members || []).map(m => m.id),
-    ...Object.keys(agentsMap)
-  ])];
-
-  const isActivelyRunning = isActivelyExecutingRunStatus(r.status);
-
-  const selectedAgentSnap = agentsMap[state.runAgentFilter] ||
-    teamDef?.members?.find(member => member.id === state.runAgentFilter);
-
-  const id = state.runAgentFilter;
-  const mode = state.mode;
-  const modes = [
-    ['split','split','Сплит'], ['graph','nodes','Полный граф'],
-    ['stream','stream','Лента'], ['artifacts','files',`Артефакты (${state.runArtifacts.length})`]
-  ];
-  const hasSourceChat = Boolean(r.source_chat_id);
-
-  return `<header class="run-header">
-    <div class="row">
-      <div class="run-title-group">
-        ${hasSourceChat ? `<button type="button" class="btn btn-sm btn-back-chat" data-action="jump-chat" data-id="${escapeHTML(r.source_chat_id)}" title="Вернуться в чат-куратор">← К чату</button>` : ''}
-        <small class="sheet-id">${sessionCode('runs',r.id)}</small>${indicator(r.status)}
-        <strong title="${escapeHTML(r.team_name || r.team_id)}">${escapeHTML(r.team_name || r.team_id)}</strong>
-      </div>
-      ${renderRunActions(r)}
-    </div>
-    <div class="row">
-      <div class="switch">${modes.map(([key,glyph,label]) =>
-        `<button data-action="mode" data-mode="${key}" aria-pressed="${mode === key}">${icon(glyph)} ${label}</button>`).join('')}</div>
-      <div class="row"><button data-action="room-metrics" aria-pressed="${!!state.roomMetrics}">Σ Метрики</button>
-      ${renderRunKPIs(r)}</div>
-    </div>
-    ${workspacePaths(r)}
-    </header>
-    ${state.roomMetrics ? roleMetrics(r,state.runEvents,id) : ""}
-    <div class="run-cockpit ${mode} ${state.artWide?"wide":""}">
-      ${['split','graph'].includes(mode) ? `<div class="room-sheet">
-    <div class="task-brief" data-goal-brief data-action="goal" aria-expanded="${state.expanded}">
-      <div class="brief-label">Задача</div><div class="goal" id="goal-text"><span>${escapeHTML(r.goal)}</span></div>
-      <button class="goal-toggle" aria-controls="goal-text" aria-expanded="${state.expanded}">
-        <span>${state.expanded ? 'Свернуть' : 'Развернуть весь промпт'}</span>${icon('down')}
-      </button>
-    </div>
-        ${graph(r,teamDef,state.runEvents,id)}
-        ${mode==='split' && selectedAgentSnap ? `<h4>Журнал передач</h4><div class="team-history"></div>`:''}
-      </div>` : ''}
-      ${mode === 'artifacts' ? renderArtifacts(r) : ''}
-      ${mode==='split'?splitter('side'):mode==='artifacts'?splitter('art'):''}
-      ${mode !== 'graph' ? `<div class="feed-pane">
-        <div class="feed-filter-banner">
-          ${id === 'all' ? `<strong>${icon('stream')} Журнал передач</strong>` : `
-          <button class="btn btn-sm" data-action="filter-agent" data-agent="all" title="Вернуться к общей ленте">${icon('close')} @${escapeHTML(id)}</button>
-          <div class="switch">
-            <button data-action="trace" aria-pressed="${!state.configure}">Журнал</button>
-            <button data-action="configure" aria-pressed="${state.configure}">Инспектор</button>
-          </div>`}
-        </div>
-        ${state.configure && selectedAgentSnap ? `<form id="configure" class="feed-stream">
-          ${roleSummary(selectedAgentSnap)}
-          ${roleMetrics(r,state.runEvents,id)}
-          ${roleCard({...selectedAgentSnap,agent_id:id})}<button class="btn btn-primary">Применить</button></form>`
-          : `<div id="run-feed-stream" class="feed-stream"></div>`}
-        ${state.configure && selectedAgentSnap ? '' : renderRunComposer(r,memberIds,isActivelyRunning)}
-      </div>` : ''}
-    </div>`;
-}
-// ============================================================================
-// EVENT BINDING (100% CSP-Compliant: Zero Inline Event Handlers)
-// ============================================================================
-
-function bindTopbarEvents() {
-  document.querySelectorAll('.top-tab').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      document.getElementById('toast-container').replaceChildren();
-      saveDrafts();
-      const tab=btn.dataset.nav;
-      if (tab==='chats') {
-        const id=state.activeChatId || state.chats[0]?.id;
-        if (id) return selectChat(id);
-        state.creatingChat=true;
-      } else if (tab==='runs') {
-        const id=state.activeRunId || state.runs[0]?.id;
-        if (id) return selectRun(id);
-        state.creatingRun=true;
-      }
-      state.tab=tab;
-      if (tab!=='library') state.sidebarTab=tab;
-      if (state.tab === 'library' && !state.selectedEntityId && !state.creatingEntity) {
-        selectLibraryEntity(state.libraryKind, null);
-      }
-      renderAll();
-    });
-  });
-}
-
-function bindDelegatedEvents() {
-  // Click delegation
-  document.addEventListener('click', async (e) => {
-    const target = e.target.closest('[data-action]');
-    if (!target) return;
-    saveDrafts();
-    const action = target.dataset.action;
-
-    switch (action) {
-      case 'quota-auto':
-        setQuotaInterval(target.dataset.minutes);
-        remember('quota.auto', String(quotaMinutes));
-        break;
-      case 'refresh-quota':
-        await refreshQuota();
-        break;
-      case 'room-metrics':
-        state.roomMetrics=!state.roomMetrics;
-        renderMainStage();
-        break;
-      case 'follow':
-        follow();
-        break;
-      case 'metrics':
-        target.setAttribute('aria-pressed', document.body.classList.toggle('metrics'));
-        break;
-      case 'wide':
-        state.artWide = !state.artWide;
-        renderMainStage();
-        break;
-      case 'sheet-node': {
-        const sheet=target.closest('.drawing');
-        for (const node of sheet.querySelectorAll('.node')) {
-          node.classList.toggle('selected',node===target);
-          node.setAttribute('aria-pressed',node===target);
-        }
-        const selector=`[data-role="${CSS.escape(target.dataset.agent)}"]`;
-        const role=document.querySelector('#form-create-run '+selector+',.library-card '+selector);
-        if (role) {
-          role.scrollIntoView({block:'nearest'});
-          role.querySelector('.pick')?.focus({preventScroll:true});
-          role.parentElement.querySelectorAll('[data-role]').forEach(el=>el.classList.toggle('chosen',el===role));
-        }
-        break;
-      }
-      case 'sessions':
-        state.sidebarTab = target.dataset.sidebarTab;
-        renderSidebar();
-        break;
-      case 'close-artifacts':
-      case 'mode':
-        setMode(target.dataset.mode || state.prevMode);
-        renderMainStage();
-        break;
-      case 'goal':
-        if (!target.classList.contains('short')) expandGoal(target, !state.expanded);
-        break;
-      case 'trace':
-      case 'configure':
-        state.configure = action === 'configure';
-        renderMainStage();
-        break;
-      case 'grant-all':
-        target.form.querySelectorAll('[data-field=autonomy]').forEach(el => setPickerValue(el,'full-auto'));
-        previewLaunch();
-        break;
-      case 'copy-code': {
-        const block = target.closest('.md-codeblock');
-        const code = block ? block.querySelector('code')?.textContent || '' : '';
-        await navigator.clipboard?.writeText(code);
-        toast('Фрагмент кода скопирован');
-        break;
-      }
-      case 'new-chat':
-        state.tab = state.sidebarTab = 'chats';
-        state.creatingChat = true;
-        renderAll();
-        break;
-      case 'cancel-new-chat':
-        if (state.activeChatId && !chatES) return selectChat(state.activeChatId);
-        state.creatingChat = false;
-        renderAll();
-        break;
-      case 'select-chat':
-        await selectChat(target.dataset.id);
-        break;
-      case 'delete-chat': {
-        e.stopPropagation();
-        const id = target.dataset.id;
-        await api(`/api/chats/${encodeURIComponent(id)}`, { method: 'DELETE' });
-        await loadChatsList();
-        if (state.activeChatId === id) {
-          chatES?.close();
-          state.activeChatId = null;
-          state.activeChat = null;
-          if (state.chats.length > 0) {
-            await selectChat(state.chats[0].id);
-            return;
-          }
-          state.creatingChat = true;
-        }
-        renderAll();
-        break;
-      }
-      case 'stop-chat':
-        if (state.activeChat) {
-          await api(`/api/chats/${encodeURIComponent(state.activeChat.id)}/cancel`, { method: 'POST' });
-          state.chatGenerating = false;
-          renderMainStage();
-        }
-        break;
-      case 'edit-context': {
-        const modal = document.getElementById('modal-root');
-        const c = state.activeChat;
-        modal.innerHTML = `<form id="form-context" class="modal-card" data-chat="${escapeHTML(c.id)}">
-          <h3>Контекст чата</h3>
-          <div class="modal-body">${contextField('edit', c)}</div>
-          <div class="modal-actions">
-            <button type="button" class="btn" data-action="close-modal">Отмена</button>
-            <button class="btn btn-primary" type="submit">Сохранить</button>
-          </div></form>`;
-        restoreDrafts(c.id, state.activeRun?.id);
-        modal.classList.remove('hidden');
-        modal.querySelector('textarea').focus();
-        break;
-      }
-      case 'open-promote-modal':
-        openPromoteModal();
-        break;
-      case 'close-modal':
-        document.getElementById('modal-root')?.classList.add('hidden');
-        break;
-      case 'jump-run':
-        state.tab = 'runs';
-        await loadRunsList();
-        await selectRun(target.dataset.id);
-        break;
-      case 'jump-chat':
-        state.tab = state.sidebarTab = 'chats';
-        await loadChatsList();
-        await selectChat(target.dataset.id);
-        break;
-      case 'preset-curator': {
-        const form = target.closest('form');
-        if (!form) break;
-        const personaSel = form.querySelector('#chat-persona');
-        const autonomySel = form.querySelector('#chat-autonomy');
-        const effortSel = form.querySelector('#chat-effort');
-        const backendSel = form.querySelector('#chat-backend');
-        const modelSel = form.querySelector('#chat-model');
-        const curatorPersona = state.catalog.personas.find((x) => x.id === 'curator');
-        const tiers = getActiveProfileTiers();
-        const frontier = tiers && tiers.frontier;
-        if (frontier && backendSel && Array.from(backendSel.parentElement.querySelector('template').content.querySelectorAll('option')).some((o) => o.value === frontier.backend)) {
-          setPickerValue(backendSel, frontier.backend);
-          state.chatExplicitBackend = frontier.backend;
-          if (modelSel) {
-            const preferredModel = frontier.model || defaultModelForBackend(frontier.backend);
-            replaceOptions(modelSel, renderBackendModelOptionsHTML(frontier.backend, preferredModel));
-            state.chatExplicitModel = modelSel.value;
-          }
-        }
-        if (personaSel && curatorPersona) {
-          setPickerValue(personaSel, 'curator');
-        }
-        if (autonomySel) {
-          setPickerValue(autonomySel, 'full-auto');
-        }
-        if (effortSel) {
-          setPickerValue(effortSel, 'high');
-        }
-        const targetSkills = new Set(['harness-meta', ...((curatorPersona && curatorPersona.suggested_skills) || [])]);
-        form.querySelectorAll('input[name="chat-skill"]').forEach((cb) => {
-          cb.checked = targetSkills.has(cb.value);
-        });
-        syncCuratorPresetButton(form);
-        break;
-      }
-      case 'new-run':
-        state.tab = state.sidebarTab = 'runs';
-        state.creatingRun = true;
-        renderAll();
-        break;
-      case 'cancel-new-run':
-        if (state.activeRunId && !runES) return selectRun(state.activeRunId);
-        state.creatingRun = false;
-        renderAll();
-        break;
-      case 'select-run':
-        await selectRun(target.dataset.id);
-        break;
-      case 'delete-run': {
-        e.stopPropagation();
-        const id = target.dataset.id;
-        await api(`/api/runs/${encodeURIComponent(id)}`, { method: 'DELETE' });
-        await loadRunsList();
-        if (state.activeRunId === id) {
-          runES?.close();
-          state.activeRunId = null;
-          state.activeRun = null;
-          if (state.runs.length > 0) {
-            await selectRun(state.runs[0].id);
-            return;
-          }
-          state.creatingRun = true;
-        }
-        renderAll();
-        break;
-      }
-      case 'filter-agent':
-        state.configure = false;
-        if (state.mode === 'graph') setMode('split');
-        state.runAgentFilter = target.dataset.agent || 'all';
-        state.runMsgTarget = draftTarget(state.activeRunId) || (state.runAgentFilter !== 'all' ? state.runAgentFilter : '');
-        renderMainStage();
-        break;
-      case 'chat-artifact':
-        await selectRun(target.dataset.id);
-        if (state.tab==='runs' && state.activeRun?.id===target.dataset.id) openArtifact(target.dataset.name);
-        break;
-      case 'select-artifact':
-        openArtifact(target.dataset.name);
-        break;
-      case 'artifact-doc':
-      case 'toggle-artifact-raw':
-        state.artifactRawMode = action==='toggle-artifact-raw';
-        renderMainStage();
-        break;
-      case 'copy-artifact':
-        if (state.selectedArtifact) {
-          await navigator.clipboard?.writeText(state.selectedArtifact.content || '');
-          toast(`Артефакт ${state.selectedArtifact.name} скопирован`);
-        }
-        break;
-      case 'run-ctrl': {
-        if (!state.activeRun) return;
-        const op = target.dataset.op;
-        const opLabels = { pause: 'пауза', resume: 'продолжен', wrapup: 'запрос итогового отчёта', stop: 'остановлен' };
-        try {
-          const updated = await api(`/api/runs/${encodeURIComponent(state.activeRun.id)}/${op}`, {
-            method: 'POST',
-            body: {},
-          });
-          state.activeRun = { ...state.activeRun, ...updated };
-          await loadRunsList();
-          toast(`Статус запуска: ${opLabels[op] || op}`);
-          renderAll();
-        } catch (err) {
-          toast(`Ошибка (${op}): ${err.message}`);
-        }
-        break;
-      }
-      case 'resolve-perm-full-access': {
-        const scope = target.dataset.scope;
-        const targetId = target.dataset.target;
-        const agentId = target.dataset.agent;
-        const reqId = target.dataset.req;
-        try {
-          if (scope === 'chat') {
-            const updated = await api(`/api/chats/${encodeURIComponent(targetId)}/model`, {
-              method: 'POST',
-              body: { autonomy: 'full-auto' },
-            });
-            if (state.activeChat && state.activeChat.id === targetId) {
-              state.activeChat = { ...state.activeChat, ...updated };
-            }
-            try {
-              await api(`/api/chats/${encodeURIComponent(targetId)}/permissions/${encodeURIComponent(reqId)}`, {
-                method: 'POST',
-                body: { allow: true },
-              });
-            } catch {
-              // Already auto-resolved by SetAutonomy
-            }
-            toast('Запрос одобрен, для чата включён полный доступ');
-          } else {
-            const updated = await api(`/api/runs/${encodeURIComponent(targetId)}/autonomy`, {
-              method: 'POST',
-              body: { autonomy: 'full-auto', agent_id: '' },
-            });
-            if (state.activeRun && state.activeRun.id === targetId) {
-              state.activeRun = { ...state.activeRun, ...updated };
-            }
-            try {
-              await api(`/api/runs/${encodeURIComponent(targetId)}/permissions/${encodeURIComponent(reqId)}`, {
-                method: 'POST',
-                body: { agent_id: agentId, allow: true },
-              });
-            } catch {
-              // Already auto-resolved by SetRunAutonomy
-            }
-            toast('Запрос одобрен, для всей команды включён полный доступ');
-          }
-          renderMainStage();
-        } catch (err) {
-          toast(`Ошибка разрешения: ${err.message}`);
-        }
-        break;
-      }
-      case 'resolve-perm': {
-        const scope = target.dataset.scope;
-        const targetId = target.dataset.target;
-        const agentId = target.dataset.agent;
-        const reqId = target.dataset.req;
-        const allow = target.dataset.allow === '1';
-        const url = scope === 'chat'
-          ? `/api/chats/${encodeURIComponent(targetId)}/permissions/${encodeURIComponent(reqId)}`
-          : `/api/runs/${encodeURIComponent(targetId)}/permissions/${encodeURIComponent(reqId)}`;
-        try {
-          await api(url, { method: 'POST', body: { agent_id: agentId, allow } });
-          toast(allow ? 'Действие разрешено' : 'Действие отклонено');
-        } catch (err) {
-          toast(`Ошибка разрешения: ${err.message}`);
-        }
-        break;
-      }
-      case 'reply-ask-user': {
-        if (!state.activeRun) return;
-        const agentId = target.dataset.agent;
-        const input = target.closest('.ask-reply').querySelector('input');
-        const clear = submitted(input);
-        const text = input ? input.value.trim() : '';
-        if (!text) return;
-        try {
-          await api(`/api/runs/${encodeURIComponent(state.activeRun.id)}/messages`, {
-            method: 'POST',
-            body: { target_agent_id: agentId, text, interrupt: false },
-          });
-          clear();
-          toast(`Ответ отправлен @${agentId}`);
-        } catch (err) {
-          toast(`Ошибка отправки ответа: ${err.message}`);
-        }
-        break;
-      }
-      case 'lib-kind':
-        selectLibraryEntity(target.dataset.kind, null);
-        renderAll();
-        break;
-      case 'select-entity':
-        selectLibraryEntity(state.libraryKind, target.dataset.id);
-        renderAll();
-        break;
-      case 'new-entity':
-        state.creatingEntity = true;
-        state.selectedEntityId = null;
-        state.editorId = '';
-        state.editorContent = starterTemplateForKind(state.libraryKind);
-        state.validationResult = null;
-        renderAll();
-        break;
-      case 'validate-entity': {
-        syncEditorFromDOM();
-        try {
-          state.validationResult = await api('/api/catalog/validate', {
-            method: 'POST',
-            body: {
-              kind: state.libraryKind,
-              id: state.editorId.trim(),
-              content: state.editorContent,
-            },
-          });
-          renderMainStage();
-        } catch (err) {
-          toast(`Ошибка проверки: ${err.message}`);
-        }
-        break;
-      }
-      case 'save-entity': {
-        syncEditorFromDOM();
-        const id = state.editorId.trim();
-        if (!id) {
-          toast('Укажите ID (slug) строчными латинскими буквами');
-          return;
-        }
-        try {
-          const res = await api('/api/catalog/upsert', {
-            method: 'POST',
-            body: {
-              kind: state.libraryKind,
-              id,
-              content: state.editorContent,
-            },
-          });
-          toast(`Сохранено: ${kindMeta(state.libraryKind).singular.toLowerCase()} «${id}»`);
-          await loadCatalog();
-          selectLibraryEntity(state.libraryKind, id);
-          state.validationResult = { valid: (res.issues || []).length === 0, issues: res.issues || [] };
-          renderAll();
-        } catch (err) {
-          if (err.data && Array.isArray(err.data.issues)) {
-            state.validationResult = { valid: false, issues: err.data.issues };
-            renderMainStage();
-          } else {
-            toast(`Ошибка сохранения: ${err.message}`);
-          }
-        }
-        break;
-      }
-      default:
-        break;
-    }
-  });
-
-  // Change delegation (e.g., team preview on run form, persona suggested skills, & live autonomy selectors)
-  document.addEventListener('change', async (e) => {
-
-    if (e.target.name === 'team_id') {
-      e.target.form.querySelector('.builder').innerHTML = builder(state.catalog.teams.find(t => t.id === e.target.value));
-    }
-    if (e.target.dataset.field === 'backend') {
-      e.target.closest('.role').querySelector('[data-field=model]').closest('label').outerHTML = models(e.target.value);
-    }
-    if (e.target.form?.id==='form-create-run') previewLaunch();
-    if (e.target && e.target.id === 'chat-backend') {
-      const nextBackend = e.target.value || 'agy';
-      state.chatExplicitBackend = nextBackend;
-      state.chatExplicitModel = defaultModelForBackend(nextBackend);
-      const modelSel = document.getElementById('chat-model');
-      if (modelSel) {
-        replaceOptions(modelSel, renderBackendModelOptionsHTML(nextBackend, state.chatExplicitModel));
-      }
-    }
-    if (e.target && e.target.id === 'chat-model') {
-      if (e.target.value === '__custom__') {
-        const custom = window.prompt('Введите ID модели:', state.chatExplicitModel || '');
-        const bk = document.getElementById('chat-backend')?.value || state.chatExplicitBackend || 'agy';
-        if (custom && custom.trim()) {
-          state.chatExplicitModel = custom.trim();
-        }
-        replaceOptions(e.target, renderBackendModelOptionsHTML(bk, state.chatExplicitModel || defaultModelForBackend(bk)));
-      } else {
-        state.chatExplicitModel = e.target.value;
-      }
-    }
-    if (e.target && e.target.id === 'live-chat-backend') {
-      const nextBackend = e.target.value || 'agy';
-      const liveModelSel = document.getElementById('live-chat-model');
-      if (liveModelSel) {
-        const nextModel = (state.activeChat && state.activeChat.backend === nextBackend)
-          ? state.activeChat.model
-          : defaultModelForBackend(nextBackend);
-        replaceOptions(liveModelSel, renderBackendModelOptionsHTML(nextBackend, nextModel));
-      }
-    }
-    if (e.target && e.target.id === 'live-chat-model') {
-      if (e.target.value === '__custom__') {
-        const bk = document.getElementById('live-chat-backend')?.value || (state.activeChat && state.activeChat.backend) || 'agy';
-        const fallback = (state.activeChat && state.activeChat.model) || defaultModelForBackend(bk);
-        const custom = window.prompt('Введите ID модели:', fallback);
-        const chosen = (custom && custom.trim()) ? custom.trim() : fallback;
-        replaceOptions(e.target, renderBackendModelOptionsHTML(bk, chosen));
-      }
-    }
-    if (['live-chat-model', 'live-chat-effort', 'live-chat-backend'].includes(e.target.id)) {
-      if (!state.activeChat) return;
-      const backend = document.getElementById('live-chat-backend')?.value || '';
-      const model = document.getElementById('live-chat-model')?.value || '';
-      const effort = document.getElementById('live-chat-effort')?.value || '';
-      try {
-        const updated = await api(`/api/chats/${encodeURIComponent(state.activeChat.id)}/model`, {
-          method: 'POST',
-          body: { backend, model, effort },
-        });
-        state.activeChat = { ...state.activeChat, ...updated };
-        await loadChatsList();
-        toast(`Модель изменена: ${updated.backend} / ${updated.model}`);
-        renderSidebar();
-      } catch (err) {
-        toast(`Ошибка смены модели: ${err.message}`);
-      }
-    }
-    if (e.target && e.target.id === 'chat-persona') {
-      const form = e.target.closest('form');
-      const p = state.catalog.personas.find((x) => x.id === e.target.value);
-      const suggested = Array.isArray(p?.suggested_skills) ? p.suggested_skills : [];
-      document.querySelectorAll('input[name="chat-skill"]').forEach((cb) => {
-        cb.checked = suggested.includes(cb.value);
-      });
-      const autonomySel = document.getElementById('chat-autonomy');
-      if (autonomySel) {
-        setPickerValue(autonomySel, p?.default_autonomy
-          ? normalizeAutonomyUI(p.default_autonomy)
-          : getSystemDefaultAutonomy());
-      }
-      const effortSel = document.getElementById('chat-effort');
-      if (effortSel && p?.default_effort) {
-        setPickerValue(effortSel, p.default_effort);
-      }
-      if (form) syncCuratorPresetButton(form);
-    }
-    if (e.target && (['chat-autonomy', 'chat-effort'].includes(e.target.id) || e.target.name === 'chat-skill')) {
-      const form = e.target.closest('form');
-      if (form) syncCuratorPresetButton(form);
-    }
-    if (e.target && e.target.id === 'live-chat-autonomy' && state.activeChat) {
-      const chosen = e.target.value;
-      try {
-        const updated = await api(`/api/chats/${encodeURIComponent(state.activeChat.id)}/model`, {
-          method: 'POST',
-          body: { autonomy: chosen },
-        });
-        state.activeChat = { ...state.activeChat, ...updated };
-        await loadChatsList();
-        toast(`Доступ чата: ${formatAutonomyBadge(updated.autonomy)}`);
-        renderAll();
-      } catch (err) {
-        toast(`Ошибка смены доступа: ${err.message}`);
-      }
-    }
-    if (e.target && e.target.id === 'live-run-autonomy' && state.activeRun) {
-      const chosen = e.target.value;
-      if (!chosen || chosen === 'mixed') return;
-      try {
-        const updated = await api(`/api/runs/${encodeURIComponent(state.activeRun.id)}/autonomy`, {
-          method: 'POST',
-          body: { autonomy: chosen, agent_id: '' },
-        });
-        state.activeRun = { ...state.activeRun, ...updated };
-        await loadRunsList();
-        toast(`Доступ команды: ${formatAutonomyBadge(chosen)}`);
-        renderAll();
-      } catch (err) {
-        toast(`Ошибка смены доступа: ${err.message}`);
-      }
-    }
-    if (e.target && e.target.id === 'run-msg-target') {
-      state.runMsgTarget = e.target.value || '';
-    }
-  });
-
-  // Enter-to-send in Single Chat and Team Room composers (Shift+Enter for newline)
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !e.isComposing && !e.defaultPrevented && !document.querySelector('dialog[open]')) {
-      const modal = document.getElementById('modal-root');
-      if (!modal.classList.contains('hidden')) modal.classList.add('hidden');
-      else if (document.querySelector('.artifacts-pane')) {
-        setMode(state.prevMode);
-        renderMainStage();
-        document.querySelector('[data-mode=artifacts]')?.focus();
-      }
-    }
-    if (e.target && e.target.id === 'chat-input' && e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      document.getElementById('form-send-chat')?.requestSubmit();
-    }
-    if (e.target && e.target.id === 'run-msg-input' && e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      document.getElementById('form-send-run-msg')?.requestSubmit();
-    }
-  });
-
-  // Form submit delegation
-  document.addEventListener('submit', async (e) => {
-    const form = e.target;
-    if (!form || !form.id) return;
-    e.preventDefault();
-
-    if (form.id === 'form-context') {
-      const id = form.dataset.chat;
-      const clear = submitted(form.elements.context_paths);
-      try {
-        const chat = await api(`/api/chats/${encodeURIComponent(id)}/context`, {
-          method: 'POST', body: {context_paths: contextPaths(new FormData(form))},
-        });
-        clear();
-        form.closest('#modal-root')?.classList.add('hidden');
-        if (state.activeChatId === id) {
-          state.activeChat = chat;
-          renderMainStage();
-        }
-      } catch (err) {
-        toast(`Ошибка контекста: ${err.message}`);
-      }
-      return;
-    }
-
-    if (form.id === 'form-create-chat') {
-      const clearPaths = submitted(form.elements.context_paths);
-      const fd = new FormData(form);
-      const skills = Array.from(form.querySelectorAll('input[name="chat-skill"]:checked')).map((el) => el.value);
-      const clear = submitted(form.querySelector('#chat-initial-prompt'));
-      const initialPrompt = String(fd.get('initial_prompt') || '').trim();
-      const payload = {
-        backend: String(fd.get('backend') || ''),
-        model: String(fd.get('model') || ''),
-        effort: String(fd.get('effort') || ''),
-        persona_id: String(fd.get('persona_id') || ''),
-        autonomy: String(fd.get('autonomy') || ''),
-        context_paths: contextPaths(fd),
-        cwd: String(fd.get('cwd') || '').trim(),
-        skills,
-      };
-      try {
-        const created = await api('/api/chats', { method: 'POST', body: payload });
-        if (initialPrompt) {
-          await api(`/api/chats/${encodeURIComponent(created.id)}/messages`, {
-            method:'POST',body:{text:initialPrompt},
-          });
-        }
-        clearPaths();
-        clear();
-        await loadChatsList();
-        await selectChat(created.id);
-      } catch (err) {
-        toast(`Ошибка создания чата: ${err.message}`);
-      }
-      return;
-    }
-
-    if (form.id === 'form-send-chat') {
-      if (!state.activeChat || state.chatGenerating) return;
-      const input = document.getElementById('chat-input');
-      const text = input ? input.value.trim() : '';
-      if (!text) return;
-      const chatId = state.activeChat.id;
-      const clear = submitted(input);
-      follow();
-      state.chatGenerating = true;
-      try {
-        await api(`/api/chats/${encodeURIComponent(state.activeChat.id)}/messages`, {
-          method: 'POST',
-          body: { text },
-        });
-        clear();
-      } catch (err) {
-        if (state.activeChatId !== chatId) return toast(err.message);
-        state.chatGenerating = false;
-        toast(`Ошибка отправки: ${err.message}`);
-        renderMainStage();
-      }
-      return;
-    }
-
-    if (form.id === 'configure') {
-      const runId = state.activeRun.id;
-      const id = state.runAgentFilter;
-      const path = '/api/runs/' + encodeURIComponent(runId);
-      try {
-        await api(path+'/members/'+encodeURIComponent(id), {method:'POST',body:overrides(form)[id]});
-        const latest = await api(path+'?events=0');
-        if (state.activeRunId === runId) {
-          state.activeRun = latest;
-          if (state.runAgentFilter !== id || state.tab !== 'runs' || state.creatingRun) return;
-          state.configure = false;
-          toast(`Обновлена роль @${id}`);
-          renderMainStage();
-        }
-      } catch (err) { toast(err.message); }
-      return;
-    }
-    if (form.id === 'form-promote-chat') {
-      if (!state.activeChat) return;
-      const clearPaths = submitted(form.elements.context_paths);
-      const fd = new FormData(form);
-      const unattended = form.querySelector('input[name="unattended"]')?.checked || false;
-      try {
-        const runRec = await api(`/api/chats/${encodeURIComponent(state.activeChat.id)}/promote`, {
-          method: 'POST',
-          body: {
-            member_overrides: overrides(form),
-            team_id: String(fd.get('team_id') || ''),
-            goal: String(fd.get('goal') || ''),
-            context_paths: contextPaths(fd),
-            cwd: String(fd.get('cwd') || ''),
-            autonomy: String(fd.get('autonomy') || ''),
-            unattended,
-          },
-        });
-        clearPaths();
-        document.getElementById('modal-root')?.classList.add('hidden');
-        toast(`Чат передан команде (${runRec.id})`);
-        state.tab = 'runs';
-        await loadRunsList();
-        await selectRun(runRec.id);
-      } catch (err) {
-        toast(`Ошибка передачи команде: ${err.message}`);
-      }
-      return;
-    }
-
-    if (form.id === 'form-create-run') {
-      const clearPaths = submitted(form.elements.context_paths);
-      const fd = new FormData(form);
-      const maxTurnsVal = Number(fd.get('max_total_turns') || 0);
-      const unattendedChecked = document.getElementById('run-unattended')?.checked;
-      const body = {
-        member_overrides: overrides(form),
-        team_id: String(fd.get('team_id') || ''),
-        goal: String(fd.get('goal') || '').trim(),
-        context_paths: contextPaths(fd),
-        cwd: String(fd.get('cwd') || '').trim(),
-        autonomy: String(fd.get('autonomy') || ''),
-        max_wall_time: String(fd.get('max_wall_time') || '').trim(),
-        max_total_turns: maxTurnsVal > 0 ? maxTurnsVal : 0,
-      };
-      if (unattendedChecked) {
-        body.unattended = true;
-      }
-      try {
-        const clear = submitted(form.querySelector('#run-goal'));
-        const runRec = await api('/api/runs', { method: 'POST', body });
-        clearPaths();
-        clear();
-        await loadRunsList();
-        await selectRun(runRec.id);
-      } catch (err) {
-        toast(`Ошибка запуска: ${err.message}`);
-      }
-      return;
-    }
-
-    if (form.id === 'form-send-run-msg') {
-      if (!state.activeRun) return;
-      const targetAgent = document.getElementById('run-msg-target')?.value || '';
-      const input = document.getElementById('run-msg-input');
-      const interruptEl = document.getElementById('run-msg-interrupt');
-      const interrupt = Boolean(interruptEl && !interruptEl.disabled && interruptEl.checked);
-      const text = input ? input.value.trim() : '';
-      if (!text) return;
-      const clear = submitted(input);
-      follow();
-      const runId = state.activeRun.id;
-      const wasActive = isActivelyExecutingRunStatus(state.activeRun.status);
-      try {
-        await api(`/api/runs/${encodeURIComponent(state.activeRun.id)}/messages`, {
-          method: 'POST',
-          body: { target_agent_id: targetAgent, text, interrupt },
-        });
-        clear();
-        if (state.activeRunId !== runId) return;
-        if (!wasActive) {
-          const latest = await api(`/api/runs/${encodeURIComponent(state.activeRun.id)}?events=0`);
-          if (state.activeRun && state.activeRun.id === latest.id) {
-            state.activeRun = latest;
-            state.runArtifacts = latest.artifacts || [];
-          }
-          await loadRunsList();
-          renderAll();
-          toast(`Запуск продолжен → @${targetAgent}`);
-        } else {
-          toast(`Сообщение отправлено @${targetAgent}`);
-        }
-      } catch (err) {
-        toast(`Ошибка отправки сообщения: ${err.message}`);
-      }
-    }
-  });
-}
-
-function syncCuratorPresetButton(form) {
-  const btn = form?.querySelector('[data-action="preset-curator"]');
-  if (!btn) return;
-  const personaVal = form.querySelector('#chat-persona')?.value || '';
-  const autonomyVal = form.querySelector('#chat-autonomy')?.value || '';
-  const effortVal = form.querySelector('#chat-effort')?.value || '';
-  const hasMeta = Boolean(form.querySelector('input[name="chat-skill"][value="harness-meta"]')?.checked);
-  const active = personaVal === 'curator' && autonomyVal === 'full-auto' && effortVal === 'high' && hasMeta;
-  btn.setAttribute('aria-pressed', String(active));
-  const actionEl = btn.querySelector('.curator-preset-action');
-  if (actionEl) {
-    actionEl.textContent = active ? 'Активен ✓' : 'Применить';
-  }
-}
-
-function syncEditorFromDOM() {
-  const idInput = document.getElementById('lib-entity-id');
-  const contentArea = document.getElementById('lib-editor-content');
-  if (idInput) state.editorId = idInput.value;
-  if (contentArea) state.editorContent = contentArea.value;
 }
 
 document.addEventListener('DOMContentLoaded', init);

@@ -115,7 +115,11 @@ const turnDisclosureState = new Map();
 let liveTurn, cursor;
 
 function rememberDisclosure(el) {
-  if (el?.dataset.disclosure) turnDisclosureState.set(el.dataset.disclosure,el.open);
+  const key = el?.dataset.disclosure;
+  if (!key) return;
+  turnDisclosureState.delete(key);
+  turnDisclosureState.set(key, el.open);
+  if (turnDisclosureState.size > 1024) turnDisclosureState.delete(turnDisclosureState.keys().next().value);
 }
 document.addEventListener('toggle',e=>rememberDisclosure(e.target),true);
 

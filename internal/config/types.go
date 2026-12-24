@@ -264,6 +264,28 @@ type HarnessConfig struct {
 	MCPServers        map[string]MCPServerSpec           `yaml:"mcp_servers,omitempty" json:"mcp_servers,omitempty"`
 }
 
+// Clone returns a deep copy of HarnessConfig so callers can safely read or mutate it concurrently.
+func (c HarnessConfig) Clone() HarnessConfig {
+	cp := c
+	if c.ProfileSets != nil {
+		cp.ProfileSets = make(map[string]map[string]ModelProfile, len(c.ProfileSets))
+		for ps, tiers := range c.ProfileSets {
+			tm := make(map[string]ModelProfile, len(tiers))
+			for t, prof := range tiers {
+				tm[t] = prof
+			}
+			cp.ProfileSets[ps] = tm
+		}
+	}
+	if c.MCPServers != nil {
+		cp.MCPServers = make(map[string]MCPServerSpec, len(c.MCPServers))
+		for name, spec := range c.MCPServers {
+			cp.MCPServers[name] = spec.Clone()
+		}
+	}
+	return cp
+}
+
 // BinaryPaths overrides CLI binary locations on a specific machine in local.yaml.
 type BinaryPaths struct {
 	Agy    string `yaml:"agy,omitempty" json:"agy,omitempty"`
@@ -284,6 +306,22 @@ type LocalConfig struct {
 	CodexPath         string                   `yaml:"codex_path,omitempty" json:"codex_path,omitempty"`
 	ClaudePath        string                   `yaml:"claude_path,omitempty" json:"claude_path,omitempty"`
 	MCPServers        map[string]MCPServerSpec `yaml:"mcp_servers,omitempty" json:"mcp_servers,omitempty"`
+}
+
+// Clone returns a deep copy of LocalConfig so callers can safely read or mutate it concurrently.
+func (c LocalConfig) Clone() LocalConfig {
+	cp := c
+	if c.Server != nil {
+		srv := *c.Server
+		cp.Server = &srv
+	}
+	if c.MCPServers != nil {
+		cp.MCPServers = make(map[string]MCPServerSpec, len(c.MCPServers))
+		for name, spec := range c.MCPServers {
+			cp.MCPServers[name] = spec.Clone()
+		}
+	}
+	return cp
 }
 
 // Persona represents ~/.harness/personas/<id>.md (YAML frontmatter + Markdown body).

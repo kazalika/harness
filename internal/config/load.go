@@ -245,8 +245,38 @@ func (w *Workspace) Reload() error {
 	return nil
 }
 
+// HarnessSnapshot returns a race-free deep copy of the current HarnessConfig.
+func (w *Workspace) HarnessSnapshot() HarnessConfig {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.Harness.Clone()
+}
+
+// LocalSnapshot returns a race-free deep copy of the current LocalConfig.
+func (w *Workspace) LocalSnapshot() LocalConfig {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.Local.Clone()
+}
+
+// CopyProfileSets returns a race-free deep copy of configured profile sets.
+func (w *Workspace) CopyProfileSets() map[string]map[string]ModelProfile {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	out := make(map[string]map[string]ModelProfile, len(w.Harness.ProfileSets))
+	for ps, tiers := range w.Harness.ProfileSets {
+		tm := make(map[string]ModelProfile, len(tiers))
+		for t, prof := range tiers {
+			tm[t] = prof
+		}
+		out[ps] = tm
+	}
+	return out
+}
+
 // SaveHarnessConfig atomically persists harness.yaml with LF line endings and updates memory.
 func (w *Workspace) SaveHarnessConfig(cfg HarnessConfig) error {
+	cfg = cfg.Clone()
 	if cfg.Server.Host == "" {
 		cfg.Server.Host = DefaultHost
 	}
@@ -256,31 +286,35 @@ func (w *Workspace) SaveHarnessConfig(cfg HarnessConfig) error {
 	if cfg.DefaultScratchDir == "" {
 		cfg.DefaultScratchDir = DefaultScratchDir
 	}
+	if cfg.ProfileSets == nil {
+		cfg.ProfileSets = make(map[string]map[string]ModelProfile)
+	}
 	raw, err := yaml.Marshal(cfg)
 	if err != nil {
 		return fmt.Errorf("marshal harness.yaml: %w", err)
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if err := writeAtomicLF(filepath.Join(w.HomeDir, "harness.yaml"), string(raw), 0o644); err != nil {
 		return err
 	}
-	w.mu.Lock()
 	w.Harness = cfg
-	w.mu.Unlock()
 	return nil
 }
 
 // SaveLocalConfig atomically persists local.yaml with LF line endings and updates memory.
 func (w *Workspace) SaveLocalConfig(cfg LocalConfig) error {
+	cfg = cfg.Clone()
 	raw, err := yaml.Marshal(cfg)
 	if err != nil {
 		return fmt.Errorf("marshal local.yaml: %w", err)
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if err := writeAtomicLF(filepath.Join(w.HomeDir, "local.yaml"), string(raw), 0o644); err != nil {
 		return err
 	}
-	w.mu.Lock()
 	w.Local = cfg
-	w.mu.Unlock()
 	return nil
 }
 

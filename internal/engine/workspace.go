@@ -55,17 +55,18 @@ func EnsureWorkspaceDir(cwd, scratchRoot, titleOrGoal string) (string, error) {
 	slug := slugifyLabel(titleOrGoal)
 	baseDir := filepath.Join(scratchRoot, fmt.Sprintf("%s-%s", datePrefix, slug))
 
+	if err := os.MkdirAll(scratchRoot, 0o755); err != nil {
+		return "", fmt.Errorf("create scratch root: %w", err)
+	}
 	candidate := baseDir
-	for suffix := 2; suffix <= 100; suffix++ {
-		if _, err := os.Stat(candidate); os.IsNotExist(err) {
-			break
+	for suffix := 2; ; suffix++ {
+		if err := os.Mkdir(candidate, 0o755); err == nil {
+			return candidate, nil
+		} else if !os.IsExist(err) {
+			return "", fmt.Errorf("create scratch workspace %s: %w", candidate, err)
 		}
 		candidate = fmt.Sprintf("%s-%d", baseDir, suffix)
 	}
-	if err := os.MkdirAll(candidate, 0o755); err != nil {
-		return "", fmt.Errorf("create scratch workspace %s: %w", candidate, err)
-	}
-	return candidate, nil
 }
 
 func slugifyLabel(s string) string {
@@ -135,6 +136,10 @@ func CreateManagedWorktree(ctx context.Context, repoDir, runDir, runID, name, ba
 	if name == "" || strings.Contains(name, "..") || !worktreeSlugRegex.MatchString(name) {
 		return "", "", fmt.Errorf("invalid worktree name %q", name)
 	}
+	baseRef = strings.TrimSpace(baseRef)
+	if strings.HasPrefix(baseRef, "-") {
+		return "", "", fmt.Errorf("invalid worktree base_ref %q", baseRef)
+	}
 	if !IsGitRepo(repoDir) {
 		return "", "", fmt.Errorf("workspace %q is not a git repository", repoDir)
 	}
@@ -153,8 +158,12 @@ func CreateManagedWorktree(ctx context.Context, repoDir, runDir, runID, name, ba
 	}
 
 	args := []string{"-C", repoDir, "worktree", "add", "-B", branch, wtPath}
-	if strings.TrimSpace(baseRef) != "" {
-		args = append(args, strings.TrimSpace(baseRef))
+	if baseRef != "" {
+		out, err := exec.CommandContext(ctx, "git", "-C", repoDir, "rev-parse", "--verify", "--end-of-options", baseRef+"^{commit}").Output()
+		if err != nil {
+			return "", "", fmt.Errorf("resolve worktree base_ref %q: %w", baseRef, err)
+		}
+		args = append(args, strings.TrimSpace(string(out)))
 	}
 
 	cmd := exec.CommandContext(ctx, "git", args...)

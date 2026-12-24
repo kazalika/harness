@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -224,6 +223,7 @@ func (e *Engine) Doctor(ctx context.Context) (SystemDoctorReport, error) {
 
 // Close gracefully stops all live chat sessions, active run workers, and macOS caffeinate child processes.
 func (e *Engine) Close() error {
+	e.BeginDrain(true)
 	e.chatsMu.Lock()
 	e.shutdown() // Also prevents new wakeupWG.Add calls under chatsMu.
 	chatList := make([]*chatRuntime, 0, len(e.chats))
@@ -242,9 +242,16 @@ func (e *Engine) Close() error {
 	for _, c := range chatList {
 		c.closeSession()
 		c.revokeChatToken(e)
+		c.configMu.Lock()
+		if c.skillsRoot != "" {
+			e.unlockStagedSkills(c.skillsRoot)
+		}
+		c.configMu.Unlock()
 	}
-	makeTreeWritable(filepath.Join(e.store.StateDir(), "chats"))
 
+	// StartRun, ResumeRun and SendUserMessage can publish a new scheduler
+	// until they return. BeginDrain has already closed admission to this group.
+	e.drain.changes.Wait()
 	e.runsMu.Lock()
 	activeRuns := make([]*runRuntime, 0, len(e.runs))
 	for _, rt := range e.runs {
@@ -269,9 +276,11 @@ func (e *Engine) Close() error {
 	for _, rt := range activeRuns {
 		<-rt.doneCh
 	}
-	makeTreeWritable(filepath.Join(e.store.StateDir(), "runs"))
 
 	e.caff.closeAll()
+	if e.store != nil {
+		return e.store.Close()
+	}
 	return nil
 }
 
@@ -338,7 +347,7 @@ func (e *Engine) CreateTeamWorktree(ctx context.Context, agent mcp.AgentContext,
 		"worktree_path": wtPath,
 		"branch":        branch,
 	})
-	rt.recordDynamicWorktree(agent.AgentID, wtPath)
+	rt.recordDynamicWorktree(wtPath)
 	return wtPath, branch, nil
 }
 

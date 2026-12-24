@@ -25,9 +25,20 @@ type CodexConfig struct {
 	CancelGracePeriod time.Duration // Default 3s
 }
 
+type codexModelsCacheEntry struct {
+	path    string
+	size    int64
+	modTime time.Time
+	valid   bool
+	models  []ModelInfo
+}
+
 // CodexAdapter implements BackendAdapter for OpenAI Codex CLI (`codex exec --json` / `codex exec resume <thread_id> --json`).
 type CodexAdapter struct {
 	cfg CodexConfig
+
+	modelsCacheMu sync.RWMutex
+	modelsCache   codexModelsCacheEntry
 }
 
 // NewCodexAdapter creates a CodexAdapter with sensible defaults.
@@ -70,14 +81,9 @@ func (c *CodexAdapter) resolveBinary() (string, error) {
 	if p, err := exec.LookPath(bin); err == nil {
 		return p, nil
 	}
-	// When using default bare "codex" and daemon PATH lacks ~/.local/bin, check ~/.local/bin/codex.
-	if bin == "codex" {
-		if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
-			cand := filepath.Join(home, ".local", "bin", "codex")
-			if fi, sErr := os.Stat(cand); sErr == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
-				return cand, nil
-			}
-		}
+	// When using default bare "codex" and daemon PATH lacks user-local bin dirs, check OS-specific fallbacks.
+	if cand, ok := resolveDefaultFallbackBinary(bin, "codex"); ok {
+		return cand, nil
 	}
 	return "", fmt.Errorf("codex binary %q not found in PATH", bin)
 }
@@ -99,7 +105,9 @@ func (c *CodexAdapter) Doctor(ctx context.Context) (BackendHealth, error) {
 
 	verCtx, cancelVer := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelVer()
-	if out, vErr := exec.CommandContext(verCtx, foundPath, "--version").CombinedOutput(); vErr == nil {
+	verCmd := exec.CommandContext(verCtx, foundPath, "--version")
+	configureCommandContextGroup(verCmd)
+	if out, vErr := verCmd.CombinedOutput(); vErr == nil {
 		health.Version = strings.TrimSpace(string(out))
 	}
 
@@ -125,6 +133,7 @@ func (c *CodexAdapter) Doctor(ctx context.Context) (BackendHealth, error) {
 		loginCtx, cancelLogin := context.WithTimeout(ctx, 4*time.Second)
 		defer cancelLogin()
 		loginCmd := exec.CommandContext(loginCtx, foundPath, "login", "status")
+		configureCommandContextGroup(loginCmd)
 		if homeErr == nil && strings.TrimSpace(c.cfg.RealCodexDir) != "" {
 			loginCmd.Env = mergeEnvMap(os.Environ(), map[string]string{"CODEX_HOME": codexHome})
 		}
@@ -177,10 +186,60 @@ func (c *CodexAdapter) readCachedModels() []ModelInfo {
 	if err != nil {
 		return nil
 	}
-	raw, err := os.ReadFile(filepath.Join(codexHome, "models_cache.json"))
+	cachePath := filepath.Join(codexHome, "models_cache.json")
+	fi, err := os.Stat(cachePath)
 	if err != nil {
+		c.modelsCacheMu.Lock()
+		if c.modelsCache.valid {
+			c.modelsCache = codexModelsCacheEntry{}
+		}
+		c.modelsCacheMu.Unlock()
 		return nil
 	}
+
+	c.modelsCacheMu.RLock()
+	if c.modelsCache.valid &&
+		c.modelsCache.path == cachePath &&
+		c.modelsCache.size == fi.Size() &&
+		c.modelsCache.modTime.Equal(fi.ModTime()) {
+		cached := c.modelsCache.models
+		c.modelsCacheMu.RUnlock()
+		return cached
+	}
+	c.modelsCacheMu.RUnlock()
+
+	f, err := os.Open(cachePath)
+	if err != nil {
+		c.modelsCacheMu.Lock()
+		c.modelsCache = codexModelsCacheEntry{}
+		c.modelsCacheMu.Unlock()
+		return nil
+	}
+	openFI, statErr := f.Stat()
+	raw, readErr := io.ReadAll(f)
+	_ = f.Close()
+	if readErr != nil {
+		return nil
+	}
+	if statErr == nil {
+		fi = openFI
+	}
+
+	out := parseCodexModelsCacheJSON(raw)
+
+	c.modelsCacheMu.Lock()
+	c.modelsCache = codexModelsCacheEntry{
+		path:    cachePath,
+		size:    fi.Size(),
+		modTime: fi.ModTime(),
+		valid:   true,
+		models:  out,
+	}
+	c.modelsCacheMu.Unlock()
+	return out
+}
+
+func parseCodexModelsCacheJSON(raw []byte) []ModelInfo {
 	var parsed codexModelsCacheFile
 	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Models) == 0 {
 		return nil
@@ -241,6 +300,22 @@ func (c *CodexAdapter) readCachedModels() []ModelInfo {
 	return out
 }
 
+func cloneModelInfos(in []ModelInfo) []ModelInfo {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]ModelInfo, len(in))
+	for i, m := range in {
+		if len(m.AllowedEfforts) > 0 {
+			eff := make([]string, len(m.AllowedEfforts))
+			copy(eff, m.AllowedEfforts)
+			m.AllowedEfforts = eff
+		}
+		out[i] = m
+	}
+	return out
+}
+
 func parseCodexReasoningLevels(rawLevels []json.RawMessage) []string {
 	allowedStd := map[string]bool{"low": true, "medium": true, "high": true, "xhigh": true}
 	seen := make(map[string]bool, 4)
@@ -279,7 +354,7 @@ func parseCodexReasoningLevels(rawLevels []json.RawMessage) []string {
 // or falls back to DefaultCodexModels().
 func (c *CodexAdapter) ListModels(_ context.Context) ([]ModelInfo, error) {
 	if cached := c.readCachedModels(); len(cached) > 0 {
-		return cached, nil
+		return cloneModelInfos(cached), nil
 	}
 	return DefaultCodexModels(), nil
 }
@@ -459,6 +534,7 @@ func (c *CodexAdapter) QueryQuota(ctx context.Context) (*QuotaSnapshot, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, resolvedBin, "app-server", "--stdio")
+	configureCommandContextGroup(cmd)
 	if strings.TrimSpace(c.cfg.RealCodexDir) != "" {
 		cmd.Env = mergeEnvMap(os.Environ(), map[string]string{"CODEX_HOME": codexHome})
 	}
@@ -473,11 +549,13 @@ func (c *CodexAdapter) QueryQuota(ctx context.Context) (*QuotaSnapshot, error) {
 	}
 	cmd.Stderr = io.Discard
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
 		return nil, err
 	}
 	defer func() {
 		_ = stdin.Close()
-		_ = cmd.Process.Kill()
+		_ = killProcessGroup(cmd)
 		_ = cmd.Wait()
 	}()
 
@@ -774,6 +852,7 @@ func (s *codexSession) PromptTurn(ctx context.Context, prompt string, handler St
 	}
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdinPipe.Close()
 		return TurnResult{}, fmt.Errorf("codex stdout pipe: %w", err)
 	}
 	var stderrBuf limitedBuffer
@@ -781,6 +860,8 @@ func (s *codexSession) PromptTurn(ctx context.Context, prompt string, handler St
 	cmd.Stderr = &stderrBuf
 
 	if err := cmd.Start(); err != nil {
+		_ = stdinPipe.Close()
+		_ = stdoutPipe.Close()
 		return TurnResult{}, fmt.Errorf("start codex exec: %w", err)
 	}
 
@@ -825,17 +906,7 @@ func (s *codexSession) PromptTurn(ctx context.Context, prompt string, handler St
 	}()
 
 	state := newCodexTurnStreamState(handler)
-	scanner := bufio.NewScanner(stdoutPipe)
-	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024) // 8 MB buffer for large tool outputs
-
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 || line[0] != '{' {
-			continue
-		}
-		state.processJSONLLine(s, line)
-	}
-	scanErr := scanner.Err()
+	scanErr := readCodexJSONLStream(stdoutPipe, s, state)
 
 	// Per Go os/exec.StdoutPipe contract, cmd.Wait() MUST be called strictly after all reads from stdoutPipe finish.
 	waitErr := cmd.Wait()
@@ -1199,12 +1270,31 @@ func mergeEnvMap(base []string, overrides map[string]string) []string {
 
 // --- JSONL Stream Parser for `codex exec --json` ---
 
+func readCodexJSONLStream(r io.Reader, sess *codexSession, state *codexTurnStreamState) error {
+	lr := newBoundedLineReader(r, maxAdapterLineBytes)
+	for {
+		line, oversized, err := lr.readLine()
+		if !oversized && len(line) > 0 {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 && trimmed[0] == '{' {
+				state.processJSONLLine(sess, trimmed)
+			}
+		}
+		if err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+	}
+}
+
 type codexJSONLEvent struct {
-	Type      string          `json:"type"`
-	ThreadID  string          `json:"thread_id,omitempty"`
-	SessionID string          `json:"session_id,omitempty"`
-	Message   string          `json:"message,omitempty"`
-	Item      *codexJSONLItem `json:"item,omitempty"`
+	Type      string         `json:"type"`
+	ThreadID  string         `json:"thread_id,omitempty"`
+	SessionID string         `json:"session_id,omitempty"`
+	Message   string         `json:"message,omitempty"`
+	Item      codexJSONLItem `json:"item,omitempty"`
 	Usage     *struct {
 		InputTokens           int64 `json:"input_tokens"`
 		CachedInputTokens     int64 `json:"cached_input_tokens"`
@@ -1309,13 +1399,13 @@ func (st *codexTurnStreamState) processJSONLLine(sess *codexSession, rawLine []b
 		if tid == "" {
 			tid = strings.TrimSpace(ev.SessionID)
 		}
-		if tid != "" {
+		if tid != "" && sess != nil {
 			sess.setProviderSessionID(tid)
 		}
 
 	case "item.started", "item.updated", "item.completed":
-		if ev.Item != nil {
-			st.processItemEvent(ev.Type, ev.Item)
+		if ev.Item.Type != "" {
+			st.processItemEvent(ev.Type, &ev.Item)
 		}
 
 	case "turn.failed":
@@ -1413,9 +1503,7 @@ func (st *codexTurnStreamState) processItemEvent(evType string, item *codexJSONL
 	case "command_execution":
 		var args json.RawMessage
 		if strings.TrimSpace(item.Command) != "" {
-			if b, err := json.Marshal(map[string]string{"command": item.Command}); err == nil {
-				args = b
-			}
+			args = marshalSingleStringJSONObject(`{"command":`, item.Command)
 		}
 		status := normalizeCodexToolStatus(evType, item.Status, item.ExitCode, item.Error)
 		st.emitToolItem(itemID, "command_execution", "execute", item.Command, status, args)
@@ -1438,9 +1526,7 @@ func (st *codexTurnStreamState) processItemEvent(evType string, item *codexJSONL
 	case "web_search":
 		var args json.RawMessage
 		if strings.TrimSpace(item.Query) != "" {
-			if b, err := json.Marshal(map[string]string{"query": item.Query}); err == nil {
-				args = b
-			}
+			args = marshalSingleStringJSONObject(`{"query":`, item.Query)
 		}
 		status := normalizeCodexToolStatus(evType, item.Status, item.ExitCode, item.Error)
 		st.emitToolItem(itemID, "web_search", "search", item.Query, status, args)
@@ -1456,6 +1542,36 @@ func (st *codexTurnStreamState) processItemEvent(evType string, item *codexJSONL
 	}
 }
 
+// marshalSingleStringJSONObject formats `{"<key>":"<val>"}` with exact encoding/json parity
+// while avoiding map[string]string and reflection allocations on the common printable-ASCII path.
+func marshalSingleStringJSONObject(prefix, val string) json.RawMessage {
+	simple := true
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			simple = false
+			break
+		}
+	}
+	if simple {
+		buf := make([]byte, 0, len(prefix)+len(val)+3)
+		buf = append(buf, prefix...)
+		buf = append(buf, '"')
+		buf = append(buf, val...)
+		buf = append(buf, '"', '}')
+		return json.RawMessage(buf)
+	}
+	quoted, err := json.Marshal(val)
+	if err != nil {
+		return nil
+	}
+	buf := make([]byte, 0, len(prefix)+len(quoted)+1)
+	buf = append(buf, prefix...)
+	buf = append(buf, quoted...)
+	buf = append(buf, '}')
+	return json.RawMessage(buf)
+}
+
 func (st *codexTurnStreamState) emitToolItem(
 	itemID, toolName, toolKind, title, status string,
 	args json.RawMessage,
@@ -1465,7 +1581,7 @@ func (st *codexTurnStreamState) emitToolItem(
 		tcID = fmt.Sprintf("codex_tc_%d", st.toolCallsCount+1)
 	}
 	trimmedArgs := bytes.TrimSpace(args)
-	if string(trimmedArgs) == "null" {
+	if bytes.Equal(trimmedArgs, jsonNullBytes) {
 		args = nil
 	}
 
@@ -1496,7 +1612,8 @@ func (st *codexTurnStreamState) emitToolItem(
 }
 
 func normalizeCodexToolStatus(evType, rawStatus string, exitCode *int, rawErr json.RawMessage) string {
-	hasErr := len(bytes.TrimSpace(rawErr)) > 0 && string(bytes.TrimSpace(rawErr)) != "null"
+	trimmedErr := bytes.TrimSpace(rawErr)
+	hasErr := len(trimmedErr) > 0 && !bytes.Equal(trimmedErr, jsonNullBytes)
 	if hasErr {
 		return "failed"
 	}

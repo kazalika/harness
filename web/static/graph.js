@@ -38,42 +38,95 @@ function sheetStamp(team, run, count) {
   return { shortCode: (initials || 'TM') + '-' + two(count), rev: 1 };
 }
 
-export function teamSheet(team, run = {}, events = [], selected, mini = false) {
-  const agents = run.agents || {};
-  const members = new Map((team?.members || []).map((m) => [m.id, m]));
-  const ids = [...new Set([...members.keys(), ...Object.keys(agents)])].filter(Boolean);
-  if (!ids.length) return '';
-  const entry = run.entry_agent_id || team?.entry;
-  const adj = team?.adjacency || {};
-  const levels = layers(ids, entry, adj);
-  const tiers = getActiveProfileTiers();
-  const delivered = new Set();
-  const context = new Map();
-  const pending = new Map();
-  const messages = [];
-  const tools = new Map();
-  for (const ev of events) {
+// Store journals append each unique message before its delivery. Retain
+// only outstanding IDs and counters, never the message bodies.
+export class GraphSummary {
+  pairs = new Map();
+  context = new Map();
+  pending = new Map();
+  outstanding = new Map();
+  tools = new Map();
+  cursor = 0;
+
+  append(ev) {
     const id = ev.agent_id;
     if (ev.type === 'message_queued') {
-      const p = parsePayload(ev);
-      messages.push({...p, from:p.from || id});
+      const {from = id, to, message_id} = parsePayload(ev);
+      if (message_id && this.outstanding.has(message_id)) return;
+      const key = JSON.stringify([from || id, to]);
+      const pair = this.pairs.get(key) || {from:from || id, to, count:0, queued:0};
+      this.pairs.set(key, pair);
+      pair.count++;
+      if (message_id) {
+        this.outstanding.set(message_id, pair);
+        pair.queued++;
+        this.pending.set(to, (this.pending.get(to) || 0) + 1);
+      }
     } else if (ev.type === 'message_delivered') {
       const p = parsePayload(ev);
       const ids = p.message_ids || [];
-      for (const mid of ids) delivered.add(mid);
-      context.set(p.agent_id || id, ids.at(-1));
-    } else if (['turn_completed','turn_cancelled_or_failed'].includes(ev.type)) {
-      context.delete(id);
-      tools.delete(id);
-    } else if (['tool_call','tool_call_update'].includes(ev.type)) {
+      const target = p.agent_id || id;
+      const last = this.outstanding.get(ids.at(-1));
+      this.context.set(target, last);
+      for (const mid of ids) {
+        const pair = this.outstanding.get(mid);
+        if (!pair) continue;
+        this.outstanding.delete(mid);
+        pair.queued--;
+        const left = this.pending.get(pair.to) - 1;
+        if (left) this.pending.set(pair.to, left);
+        else this.pending.delete(pair.to);
+      }
+    } else if (ev.type === 'turn_completed' || ev.type === 'turn_cancelled_or_failed') {
+      this.context.delete(id);
+      this.tools.delete(id);
+    } else if (ev.type === 'tool_call' || ev.type === 'tool_call_update') {
       const p = parsePayload(ev);
-      if (ev.type === 'tool_call') tools.set(id,p);
-      else if (tools.get(id)?.tool_call_id === p.tool_call_id) tools.set(id,{...tools.get(id), ...p});
+      const current = this.tools.get(id);
+      if (ev.type === 'tool_call' || current?.tool_call_id === p.tool_call_id) {
+        const tool = ev.type === 'tool_call' ? p : {...current, ...p};
+        const {tool_name, tool_status, tool_call_id} = tool;
+        this.tools.set(id, {tool_name, tool_status, tool_call_id});
+      }
     }
   }
-  for (const m of messages) {
-    if (m.message_id && !delivered.has(m.message_id)) pending.set(m.to,(pending.get(m.to)||0)+1);
+}
+
+// Snapshot replacement creates a new array. Weak keys let old runs go.
+const summaries = new WeakMap();
+function summarize(events) {
+  let summary = summaries.get(events);
+  if (!summary || summary.cursor > events.length) {
+    summary = new GraphSummary();
+    summaries.set(events, summary);
   }
+  while (summary.cursor < events.length) summary.append(events[summary.cursor++]);
+  return summary;
+}
+
+// A run snapshot owns membership. Catalog data only supplies defaults and
+// ordering. Previews and placeholders without a snapshot use the template.
+export function graphTopology(team, run) {
+  const members = new Map((team?.members || []).map(m => [m.id, m]));
+  const agents = run.agents ?? {};
+  const ids = [...new Set([...members.keys(), ...Object.keys(agents)])]
+    .filter(id => id && (run.agents == null || Object.hasOwn(agents, id)));
+  const entry = run.entry_agent_id || team?.entry;
+  const present = new Set(ids);
+  const adj = Object.fromEntries(ids.map(id => [
+    id, (team?.adjacency?.[id] ?? []).filter(peer => present.has(peer)),
+  ]));
+  return {ids, entry, adj, members, agents};
+}
+
+export function teamSheet(team, run = {}, events = [], selected, mini = false) {
+  const {ids, entry, adj, members, agents} = graphTopology(team, run);
+  if (!ids.length) return '';
+  // Without a catalog, group disconnected participants into one lane column.
+  const levels = !team && ids.length > 1 && ids.includes(entry)
+    ? [[entry], ids.filter(id => id !== entry)] : layers(ids, entry, adj);
+  const tiers = getActiveProfileTiers();
+  const {pairs, context, pending, tools} = events instanceof GraphSummary ? events : summarize(events);
   const active = id => ['running','thinking','tool'].includes(agents[id]?.status);
   const nodes = levels.flatMap((level, stage) =>
     level.map((id, lane) => {
@@ -113,15 +166,14 @@ export function teamSheet(team, run = {}, events = [], selected, mini = false) {
     const key = JSON.stringify([from, to]);
     const edge = links.get(key) || { from, to, isCycleBackEdge: stages.get(to) <= stages.get(from) };
     if (message) {
-      edge.count = (edge.count || 0) + 1;
-      const mid = message.message_id;
-      if (mid && !delivered.has(mid)) edge.queued = (edge.queued || 0)+1;
-      if (mid && context.get(to) === mid && active(to)) edge.active = true;
+      edge.count = message.count;
+      edge.queued = message.queued;
+      edge.active = context.get(to) === message && active(to);
     }
     links.set(key, edge);
   }
   for (const id of ids) for (const peer of adj[id] || []) add(id, peer);
-  for (const m of messages) add(m.from,m.to,m);
+  for (const m of pairs.values()) add(m.from,m.to,m);
   const data = {
     agents: nodes,
     edges: [...links.values()],
@@ -139,7 +191,7 @@ export function teamSheet(team, run = {}, events = [], selected, mini = false) {
 }
 
 export function graph(run, team, events, selected) {
-  return `<section class="canvas"><div class="plane">${teamSheet(team, run, events, selected) || 'Участников пока нет'}</div></section>`;
+  return `<section class="canvas" tabindex="0" aria-label="Граф команды. Для прокрутки используйте стрелки"><div class="plane">${teamSheet(team, run, events, selected) || 'Участников пока нет'}</div></section>`;
 }
 
 document.addEventListener('keydown', (e) => {
@@ -158,20 +210,22 @@ function blueprint(data, width, mini, selected, action, runId) {
   const rows = Math.max(...counts);
   const grid = mini ? 4 : 8;
   const snap = (v) => Math.floor(v / grid) * grid;
-  const margin = mini ? 24 : 48;
+  const narrow = !mini && cols === 3 && nodes.length <= 5;
+  if (narrow) width = 552;
+  const margin = mini ? 24 : narrow ? 16 : 48;
   const w = mini ? 72 : Math.max(152, Math.min(184, snap((width - 2 * margin - 64 * (cols - 1)) / cols)));
   const gap = mini
     ? 32
     : Math.max(32, Math.min(80, snap((width - 2 * margin - cols * w) / Math.max(1, cols - 1))));
   const span = cols * w + (cols - 1) * gap;
   const W = Math.max(Math.floor(width), span + margin * 2);
-  const compact = action === 'filter-agent' && nodes.some(node => node.id === selected) && state.mode === 'split';
+  const compact = rows > 4 || action === 'filter-agent' && nodes.some(node => node.id === selected) && state.mode === 'split';
   const lane = mini ? 36 : compact ? 80 : 96;
   const h = mini ? 24 : 64;
   const top = mini ? 20 : compact ? 40 : rows === 3 ? 48 : 64;
   const bottom = top + h + (rows - 1) * lane;
   const H = bottom + (mini ? 32 : compact ? 72 : rows === 3 ? 64 : 88);
-  const inset = mini ? 12 : 24;
+  const inset = mini || narrow ? 12 : 24;
   const x = (stage) => snap((W - span) / 2) + stage * (w + gap);
   const y = (row) => top + row * lane;
   const pos = new Map(
@@ -179,7 +233,7 @@ function blueprint(data, width, mini, selected, action, runId) {
       a.id,
       {
         x: x(a.stage),
-        y: y(a.lane + (rows - counts[a.stage]) / 2),
+        y: y(a.lane + (rows > 4 && !mini ? 0 : (rows - counts[a.stage]) / 2)),
       },
     ]),
   );
@@ -203,6 +257,7 @@ function blueprint(data, width, mini, selected, action, runId) {
     .join('');
   const joints = new Set();
 
+  const labels = new Set();
   function wire(e) {
     const a = pos.get(e.from),
       b = pos.get(e.to);
@@ -211,21 +266,32 @@ function blueprint(data, width, mini, selected, action, runId) {
       sy = a.y + h / 2,
       ey = b.y + h / 2;
     const mid = start + gap / 2,
-      back = e.isCycleBackEdge,
-      base = H - inset - (mini ? 8 : 24);
+      back = e.isCycleBackEdge;
     const offset = mini ? 6 : 14;
+    // Route links that skip columns below the intervening cards.
+    const long = Math.abs(b.x - a.x) > w + gap;
+    const bus = bottom + (mini ? 6 : 16);
     const d =
       a.x === b.x
         ? `M${start} ${sy}h${offset}V${ey}H${start}`
+        : long
+          ? back
+            ? `M${a.x} ${sy + offset}h${-gap / 3}V${bus}H${b.x + w + gap / 3}V${ey + offset}H${b.x + w}`
+            : `M${start} ${sy}H${mid}V${bus}H${end - gap / 2}V${ey}H${end - 4}`
         : back
-          ? `M${start} ${sy}h${gap / 3}V${base}H${end - gap / 3}V${ey}H${end}`
+          ? `M${a.x} ${sy + offset}H${a.x - gap / 3}V${ey + offset}H${b.x + w}`
           : `M${start + 4} ${sy}H${mid}V${ey}H${end - 4}`;
-    // A fan shares its trunk. Label each separate branch.
-    const split = counts[nodes.find((n) => n.id === e.to).stage] > 1;
-    const tx =
-      a.x === b.x ? start + offset : back ? (start + end) / 2 : split ? (mid + end) / 2 : (start + mid) / 2;
-    const labelX = !back && !split && sy === ey ? (start+end)/2 : tx;
-    const ty = a.x === b.x ? (sy + ey) / 2 : back ? base : split ? ey : sy;
+    // Use the branch next to a leaf, separating inbound and return
+    // counts vertically. Shared branches expose extra counts via title.
+    const branch = back ? a : b;
+    const labelX = branch.x - gap / 2;
+    const ty = back ? sy + 26 : ey - 6;
+    const slot = labelX + ',' + ty;
+    const count = '×' + e.count + (e.queued ? ' +' + e.queued : '');
+    const badge = a.x !== b.x && !mini && e.count != null && !labels.has(slot)
+      && branch.x >= gap && count.length * 7 <= gap - 6;
+    if (badge) labels.add(slot);
+    const title = escapeHTML(e.from + ' → ' + e.to + (e.count ? ' ' + count : ''));
     const live = e.active && !['completed','stopped','failed','paused','paused_interrupted'].includes(data.status);
     const linked = e.from === selected || e.to === selected;
     if (!back) {
@@ -233,8 +299,8 @@ function blueprint(data, width, mini, selected, action, runId) {
       if (edges.some((v) => v !== e && !v.isCycleBackEdge && v.to === e.to)) joints.add(mid + ',' + ey);
     }
     const marker = 'url(#' + prefix + 'arrow)';
-    return `<path class="wire ${e.queued ? "queued" : e.count ? "used" : "unused"} ${linked ? 'linked' : ''} ${live ? 'live' : ''} ${back ? 'cycle' : ''}" d="${d}" marker-end="${marker}" ${e.bidirectional ? 'marker-start="' + marker + '"' : ''}/>
-      ${!mini && e.count != null ? `<text class="t-data count" x="${labelX}" y="${ty - 6}" text-anchor="middle">×${e.count}${e.queued ? ' +'+e.queued : ''}</text>` : ''}
+    return `<path class="wire ${e.queued ? "queued" : e.count ? "used" : "unused"} ${linked ? 'linked' : ''} ${live ? 'live' : ''} ${back ? 'cycle' : ''}" d="${d}" marker-end="${marker}" ${e.bidirectional ? 'marker-start="' + marker + '"' : ''}><title>${title}</title></path>
+      ${badge ? `<text class="t-data count" x="${labelX}" y="${ty}" text-anchor="middle">${count}</text>` : ''}
 `;
   }
   function node(a, i) {

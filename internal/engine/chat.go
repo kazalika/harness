@@ -58,9 +58,13 @@ type PromoteChatParams struct {
 }
 
 type chatRuntime struct {
-	turnMu sync.Mutex
+	turnMu     sync.Mutex
+	skillsRoot string
+	configMu   sync.Mutex // serialize session setup with switches, never held during PromptTurn
 
 	mu                   sync.Mutex
+	turnID               uint64
+	cancelTurn           context.CancelFunc
 	session              adapter.AgentSession
 	backend              string
 	mcpToken             string
@@ -231,6 +235,10 @@ func (e *Engine) CreateChat(_ context.Context, params CreateChatParams) (*store.
 // SwitchChatModel switches model, effort, backend, persona, or skills on a Single Chat.
 // Same-backend model changes execute live via SetModel; cross-backend switches trigger ContextHydrator on next message.
 func (e *Engine) SwitchChatModel(ctx context.Context, chatID string, params SwitchChatModelParams) (*store.ChatRecord, error) {
+	rt := e.getOrCreateChatRuntime(chatID)
+	rt.configMu.Lock()
+	defer rt.configMu.Unlock()
+
 	cur, err := e.store.GetChat(chatID)
 	if err != nil {
 		return nil, err
@@ -297,7 +305,6 @@ func (e *Engine) SwitchChatModel(ctx context.Context, chatID string, params Swit
 		}
 	}
 
-	rt := e.getOrCreateChatRuntime(chatID)
 	backendChanged := !strings.EqualFold(cur.Backend, effBackend)
 	personaOrSkillsChanged := personaID != cur.PersonaID || !equalStringSlices(skills, cur.Skills)
 	modelOrEffortChanged := !strings.EqualFold(cur.Model, effModel) || !strings.EqualFold(cur.Effort, effEffort) ||
@@ -376,7 +383,10 @@ func (e *Engine) SendChatMessage(ctx context.Context, chatID, text string) (*ada
 	return e.runChatTurnLocked(ctx, rt, chatID, text, true)
 }
 
-// runChatTurnLocked streams both human and reactive turns while turnMu is held.
+// runChatTurnLocked is the single executor for human and reactive turns.
+// Both callers hold turnMu. The mutex gives exclusion, not FIFO ordering.
+// A future inbox should order human messages before this point and coalesce
+// only notifications, preserving the wakeup limit and drain reservations.
 func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID, text string, human bool) (*adapter.TurnResult, error) {
 	if ctx.Value(reservedChat{}) != chatID {
 		admitted, finish, err := e.admit(ctx, chatID)
@@ -390,10 +400,32 @@ func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID,
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	rt.mu.Lock()
+	rt.turnID++
+	id := rt.turnID
+	rt.cancelTurn = cancel
+	rt.mu.Unlock()
+	defer func() {
+		rt.mu.Lock()
+		if rt.turnID == id {
+			rt.cancelTurn = nil
+		}
+		rt.mu.Unlock()
+		cancel()
+	}()
 	stop := context.AfterFunc(e.lifetime, cancel)
 	defer stop()
 
+	rt.configMu.Lock()
+	preparing := true
+	defer func() {
+		if preparing {
+			rt.configMu.Unlock()
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	chat, err := e.store.GetChat(chatID)
 	if err != nil {
 		return nil, err
@@ -404,9 +436,14 @@ func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID,
 		return nil, fmt.Errorf("unknown backend adapter %q", chat.Backend)
 	}
 
-	priorEvents, err := e.store.ReadChatEvents(chatID, 0)
-	if err != nil {
-		return nil, err
+	sess, liveBackend := rt.getSession()
+	reuse := sess != nil && strings.EqualFold(liveBackend, chat.Backend)
+	var priorEvents []store.Event
+	if !reuse && !e.hydrator.ShouldNativeResume(chat.LastProviderBackend, chat.Backend, chat.ProviderSessionID, false) {
+		priorEvents, err = e.store.ReadChatEvents(chatID, 0)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	if human {
@@ -441,10 +478,16 @@ func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID,
 		}
 	}
 
-	sess, hydrated, hydratedBrief, err := e.ensureChatSession(ctx, rt, ad, chat, persona, wsAccess, priorEvents)
-	if err != nil {
-		return nil, err
+	var hydrated bool
+	var hydratedBrief string
+	if !reuse {
+		sess, hydrated, hydratedBrief, err = e.ensureChatSession(ctx, rt, ad, chat, persona, wsAccess, priorEvents)
+		if err != nil {
+			return nil, err
+		}
 	}
+	preparing = false
+	rt.configMu.Unlock()
 
 	promptToSend := text
 	if hydrated && hydratedBrief != "" {
@@ -473,6 +516,9 @@ func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID,
 		}
 	}()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	res, turnErr := sess.PromptTurn(ctx, promptToSend, func(ev adapter.StreamEvent) {
 		switch ev.Type {
 		case adapter.StreamSessionInfo:
@@ -506,9 +552,9 @@ func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID,
 	}
 
 	_, _ = e.store.MutateChat(chatID, func(rec *store.ChatRecord) error {
-		if sid != "" {
+		if live, _ := rt.getSession(); sid != "" && live == sess && strings.EqualFold(rec.Backend, chat.Backend) {
 			rec.ProviderSessionID = sid
-			rec.LastProviderBackend = rec.Backend
+			rec.LastProviderBackend = chat.Backend
 		}
 		if turnErr == nil {
 			rec.TurnCount++
@@ -539,19 +585,23 @@ func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID,
 	return &res, nil
 }
 
-// CancelChatTurn cancels any in-flight PromptTurn on chatID.
-func (e *Engine) CancelChatTurn(ctx context.Context, chatID string) error {
+// CancelChatTurn also covers session startup and workspace acquisition.
+func (e *Engine) CancelChatTurn(_ context.Context, chatID string) error {
 	e.chatsMu.Lock()
 	rt, ok := e.chats[chatID]
 	e.chatsMu.Unlock()
 	if !ok {
 		return nil
 	}
-	sess, _ := rt.getSession()
-	if sess == nil {
-		return nil
+	// Capture only this turn's context. The session can be reused by the
+	// next turn before cancellation runs. Adapters propagate ctx cancellation.
+	rt.mu.Lock()
+	cancel := rt.cancelTurn
+	rt.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
-	return sess.CancelTurn(ctx)
+	return nil
 }
 
 // ResolveChatPermission approves or denies an interactive permission request on chatID.
@@ -669,11 +719,6 @@ func (e *Engine) ensureChatSession(
 	wsAccess config.WorkspaceAccess,
 	priorEvents []store.Event,
 ) (adapter.AgentSession, bool, string, error) {
-	sess, liveBackend := rt.getSession()
-	if sess != nil && strings.EqualFold(liveBackend, rec.Backend) {
-		return sess, false, "", nil
-	}
-
 	hydrated := false
 	hydratedBrief := ""
 	canResume := e.hydrator.ShouldNativeResume(rec.LastProviderBackend, rec.Backend, rec.ProviderSessionID, false)
@@ -685,15 +730,11 @@ func (e *Engine) ensureChatSession(
 		hydratedBrief = e.hydrator.BuildHydratedBrief("cross_provider_or_session_recovery", nil, priorEvents, "")
 	}
 
-	var staged []StagedSkill
-	var roSkillDirs []string
-	if len(rec.Skills) > 0 {
-		skillsRoot := filepath.Join(e.store.ChatDir(rec.ID), "skills")
-		var sErr error
-		staged, roSkillDirs, sErr = StageAgentSkills(e.ws, skillsRoot, rec.Skills)
-		if sErr != nil {
-			return nil, false, "", sErr
-		}
+	skillsRoot := filepath.Join(e.store.ChatDir(rec.ID), "skills")
+	rt.skillsRoot = skillsRoot
+	staged, roSkillDirs, err := e.stageSkills(skillsRoot, rec.Skills)
+	if err != nil {
+		return nil, false, "", err
 	}
 
 	skillEnv, _ := e.ws.ResolveSkillEnv(rec.Skills)
@@ -780,6 +821,12 @@ func (e *Engine) ensureChatSession(
 	})
 	if sErr != nil {
 		return nil, false, "", sErr
+	}
+	if err := ctx.Err(); err != nil {
+		if closeErr := newSess.Close(); closeErr != nil {
+			log.Printf("chat %s: close canceled session: %v", rec.ID, closeErr)
+		}
+		return nil, false, "", err
 	}
 	rt.setSession(newSess, rec.Backend)
 	return newSess, hydrated, hydratedBrief, nil

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 var forbiddenSubagentTools = map[string]bool{
@@ -56,6 +57,21 @@ func NewAgyAdapter(cfg AgyConfig) *AgyAdapter {
 
 func (a *AgyAdapter) Name() string {
 	return "agy"
+}
+
+func (a *AgyAdapter) resolveBinary() (string, error) {
+	bin := strings.TrimSpace(a.cfg.BinaryPath)
+	if bin == "" {
+		bin = "agy"
+	}
+	if p, err := exec.LookPath(bin); err == nil {
+		return p, nil
+	}
+	// When using default bare "agy" and daemon PATH lacks user-local bin dirs, check OS-specific fallbacks.
+	if cand, ok := resolveDefaultFallbackBinary(bin, "agy"); ok {
+		return cand, nil
+	}
+	return "", fmt.Errorf("agy binary %q not found in PATH", bin)
 }
 
 func (a *AgyAdapter) realGeminiDir() (string, error) {
@@ -117,7 +133,7 @@ func (a *AgyAdapter) Doctor(ctx context.Context) (BackendHealth, error) {
 		Details: make(map[string]string),
 	}
 
-	resolvedBin, err := exec.LookPath(a.cfg.BinaryPath)
+	resolvedBin, err := a.resolveBinary()
 	if err != nil {
 		health.Ready = false
 		health.Message = fmt.Sprintf("agy binary %q not found in PATH", a.cfg.BinaryPath)
@@ -128,7 +144,9 @@ func (a *AgyAdapter) Doctor(ctx context.Context) (BackendHealth, error) {
 	// Check version lightly (--version)
 	verCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if out, vErr := exec.CommandContext(verCtx, resolvedBin, "--version").CombinedOutput(); vErr == nil {
+	verCmd := exec.CommandContext(verCtx, resolvedBin, "--version")
+	configureCommandContextGroup(verCmd)
+	if out, vErr := verCmd.CombinedOutput(); vErr == nil {
 		health.Version = strings.TrimSpace(string(out))
 	}
 
@@ -162,7 +180,7 @@ func (a *AgyAdapter) Doctor(ctx context.Context) (BackendHealth, error) {
 
 // ListModels queries `agy models` (TSV output) and falls back to the empirical spike catalog.
 func (a *AgyAdapter) ListModels(ctx context.Context) ([]ModelInfo, error) {
-	resolvedBin, err := exec.LookPath(a.cfg.BinaryPath)
+	resolvedBin, err := a.resolveBinary()
 	if err != nil {
 		return DefaultAgyModels(), nil
 	}
@@ -170,6 +188,7 @@ func (a *AgyAdapter) ListModels(ctx context.Context) ([]ModelInfo, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, resolvedBin, "models")
+	configureCommandContextGroup(cmd)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = io.Discard
@@ -230,7 +249,7 @@ type agyUsageResponse struct {
 
 // QueryQuota executes `agy usage --json` and parses command.data.groups[].buckets[].
 func (a *AgyAdapter) QueryQuota(ctx context.Context) (*QuotaSnapshot, error) {
-	resolvedBin, err := exec.LookPath(a.cfg.BinaryPath)
+	resolvedBin, err := a.resolveBinary()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrBackendUnavailable, err)
 	}
@@ -239,6 +258,7 @@ func (a *AgyAdapter) QueryQuota(ctx context.Context) (*QuotaSnapshot, error) {
 	defer cancel()
 
 	cmd := exec.CommandContext(cmdCtx, resolvedBin, "usage", "--json")
+	configureCommandContextGroup(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -295,7 +315,7 @@ func ParseAgyUsageJSON(raw []byte) (*QuotaSnapshot, error) {
 // StartSession launches `agy acp --stdio`, performs ACP handshake, creates or loads the session,
 // and explicitly configures model + mode (preventing the session/load model-reset trap).
 func (a *AgyAdapter) StartSession(ctx context.Context, cfg SessionConfig) (AgentSession, error) {
-	resolvedBin, err := exec.LookPath(a.cfg.BinaryPath)
+	resolvedBin, err := a.resolveBinary()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrBackendUnavailable, err)
 	}
@@ -328,40 +348,45 @@ func (a *AgyAdapter) StartSession(ctx context.Context, cfg SessionConfig) (Agent
 	}
 	cmd.Env = envList
 
-	// Control pipe so child wrappers can also detect sudden parent death via FD EOF.
-	ctrlRead, ctrlWrite, pipeErr := os.Pipe()
-	if pipeErr == nil {
-		cmd.ExtraFiles = []*os.File{ctrlRead}
+	// Control pipe so child wrappers on POSIX systems can detect sudden parent death via FD EOF.
+	ctrlRead, ctrlWrite := attachControlPipe(cmd)
+	closeCtrlPipe := func() {
+		if ctrlRead != nil {
+			_ = ctrlRead.Close()
+		}
+		if ctrlWrite != nil {
+			_ = ctrlWrite.Close()
+		}
 	}
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		if pipeErr == nil {
-			_ = ctrlRead.Close()
-			_ = ctrlWrite.Close()
-		}
+		closeCtrlPipe()
 		return nil, fmt.Errorf("agy stdin pipe: %w", err)
 	}
-	stdout, err := cmd.StdoutPipe()
+	// Use an explicit os.Pipe for stdout rather than cmd.StdoutPipe() so cmd.Wait()
+	// can run concurrently with readLoop without violating the os/exec.StdoutPipe contract.
+	stdoutRead, stdoutWrite, err := os.Pipe()
 	if err != nil {
-		if pipeErr == nil {
-			_ = ctrlRead.Close()
-			_ = ctrlWrite.Close()
-		}
+		_ = stdin.Close()
+		closeCtrlPipe()
 		return nil, fmt.Errorf("agy stdout pipe: %w", err)
 	}
+	cmd.Stdout = stdoutWrite
+
 	var stderrBuf limitedBuffer
 	stderrBuf.max = 32 * 1024
 	cmd.Stderr = &stderrBuf
 
 	if err := cmd.Start(); err != nil {
-		if pipeErr == nil {
-			_ = ctrlRead.Close()
-			_ = ctrlWrite.Close()
-		}
+		_ = stdoutRead.Close()
+		_ = stdoutWrite.Close()
+		_ = stdin.Close()
+		closeCtrlPipe()
 		return nil, fmt.Errorf("start agy acp: %w", err)
 	}
-	if pipeErr == nil {
+	_ = stdoutWrite.Close() // child owns write end; readLoop owns stdoutRead until EOF
+	if ctrlRead != nil {
 		_ = ctrlRead.Close() // child owns read end; parent holds ctrlWrite until Close()
 	}
 
@@ -382,7 +407,10 @@ func (a *AgyAdapter) StartSession(ctx context.Context, cfg SessionConfig) (Agent
 		_ = cmd.Wait()
 		close(sess.waitDone)
 	}()
-	go sess.readLoop(stdout)
+	go func() {
+		defer stdoutRead.Close()
+		sess.readLoop(stdoutRead)
+	}()
 
 	if err := sess.handshakeAndInitSession(ctx); err != nil {
 		_ = sess.Close()
@@ -415,6 +443,7 @@ func (e *rpcError) Error() string {
 type activeTurnState struct {
 	ctx            context.Context
 	handler        StreamHandler
+	done           chan struct{}
 	seenToolCalls  map[string]bool
 	toolCallsCount int
 	textBuilder    strings.Builder
@@ -436,9 +465,12 @@ type agySession struct {
 	pendingRPCs map[string]chan rpcMessage
 	closed      bool
 
+	autonomyMu sync.Mutex
+
 	permMu      sync.Mutex
 	pendingPerm map[string]chan bool
 
+	promptMu   sync.Mutex
 	turnMu     sync.Mutex
 	activeTurn *activeTurnState
 
@@ -571,6 +603,29 @@ func (s *agySession) notifyRPC(method string, params any) error {
 	})
 }
 
+var (
+	sessionUpdateMethodNeedle = []byte(`"session/update"`)
+	jsonNullBytes             = []byte("null")
+)
+
+type rawJSONSlice []byte
+
+func (r *rawJSONSlice) UnmarshalJSON(data []byte) error {
+	*r = data
+	return nil
+}
+
+type acpSessionUpdateEnvelope struct {
+	ID     rawJSONSlice           `json:"id,omitempty"`
+	Method string                 `json:"method,omitempty"`
+	Params acpSessionUpdateParams `json:"params"`
+}
+
+func hasRPCID(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, jsonNullBytes)
+}
+
 func (s *agySession) readLoop(r io.Reader) {
 	defer func() {
 		close(s.readerDone)
@@ -583,15 +638,29 @@ func (s *agySession) readLoop(r io.Reader) {
 		s.rpcMu.Unlock()
 	}()
 
-	br := bufio.NewReader(r)
+	lr := newBoundedLineReader(r, maxAdapterLineBytes)
 	for {
-		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
+		line, oversized, err := lr.readLine()
+		if !oversized && len(line) > 0 {
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) > 0 && trimmed[0] == '{' {
-				var msg rpcMessage
-				if uErr := json.Unmarshal(trimmed, &msg); uErr == nil {
-					s.dispatchIncoming(msg)
+				if bytes.Contains(trimmed, sessionUpdateMethodNeedle) {
+					var env acpSessionUpdateEnvelope
+					if uErr := json.Unmarshal(trimmed, &env); uErr == nil {
+						if env.Method == "session/update" && !hasRPCID(env.ID) {
+							s.applySessionUpdate(&env.Params)
+						} else {
+							var msg rpcMessage
+							if mErr := json.Unmarshal(trimmed, &msg); mErr == nil {
+								s.dispatchIncoming(msg)
+							}
+						}
+					}
+				} else {
+					var msg rpcMessage
+					if uErr := json.Unmarshal(trimmed, &msg); uErr == nil {
+						s.dispatchIncoming(msg)
+					}
 				}
 			}
 		}
@@ -602,7 +671,7 @@ func (s *agySession) readLoop(r io.Reader) {
 }
 
 func (s *agySession) dispatchIncoming(msg rpcMessage) {
-	hasID := len(bytes.TrimSpace(msg.ID)) > 0 && string(bytes.TrimSpace(msg.ID)) != "null"
+	hasID := hasRPCID(msg.ID)
 
 	switch {
 	case msg.Method != "" && hasID:
@@ -867,19 +936,39 @@ func (s *agySession) effectiveACPMode() string {
 	return effectiveACPModeFor(s.getAutonomy())
 }
 
-// SetAutonomy updates the autonomy mode on a live ACP session, auto-approving any blocked
-// permission prompts when switching to full-auto and calling session/set_mode if ACP mode changes.
+// SetAutonomy updates the autonomy mode on a live ACP session.
+// When ACP mode changes, session/set_mode completes BEFORE committing local autonomy
+// or unblocking pending interactive permissions so the CLI never resumes in a stale mode.
 func (s *agySession) SetAutonomy(ctx context.Context, mode AutonomyMode) error {
 	norm := NormalizeAutonomyMode(string(mode))
 	if norm == "" {
 		norm = AutonomyWorkspaceAuto
 	}
 
-	s.sessionMu.Lock()
+	s.autonomyMu.Lock()
+	defer s.autonomyMu.Unlock()
+
+	s.sessionMu.RLock()
 	prevACPMode := effectiveACPModeFor(s.cfg.Autonomy)
-	s.cfg.Autonomy = norm
-	nextACPMode := effectiveACPModeFor(norm)
 	sid := s.sessionID
+	s.sessionMu.RUnlock()
+
+	if sid == "" {
+		return fmt.Errorf("session not initialized")
+	}
+
+	nextACPMode := effectiveACPModeFor(norm)
+	if prevACPMode != nextACPMode {
+		if err := s.callRPC(ctx, "session/set_mode", map[string]any{
+			"sessionId": sid,
+			"modeId":    nextACPMode,
+		}, nil); err != nil {
+			return fmt.Errorf("agy acp session/set_mode(%s): %w", nextACPMode, err)
+		}
+	}
+
+	s.sessionMu.Lock()
+	s.cfg.Autonomy = norm
 	s.sessionMu.Unlock()
 
 	if norm == AutonomyFullAuto {
@@ -893,17 +982,6 @@ func (s *agySession) SetAutonomy(ctx context.Context, mode AutonomyMode) error {
 		s.permMu.Unlock()
 	}
 
-	if sid == "" {
-		return fmt.Errorf("session not initialized")
-	}
-	if prevACPMode != nextACPMode {
-		if err := s.callRPC(ctx, "session/set_mode", map[string]any{
-			"sessionId": sid,
-			"modeId":    nextACPMode,
-		}, nil); err != nil {
-			return fmt.Errorf("agy acp session/set_mode(%s): %w", nextACPMode, err)
-		}
-	}
 	return nil
 }
 
@@ -957,6 +1035,9 @@ type acpPromptResponse struct {
 
 // PromptTurn executes a turn via `session/prompt`, streaming updates and intercepting permissions.
 func (s *agySession) PromptTurn(ctx context.Context, prompt string, handler StreamHandler) (TurnResult, error) {
+	s.promptMu.Lock()
+	defer s.promptMu.Unlock()
+
 	sid := s.ProviderSessionID()
 	if sid == "" {
 		return TurnResult{}, fmt.Errorf("session not initialized")
@@ -966,6 +1047,7 @@ func (s *agySession) PromptTurn(ctx context.Context, prompt string, handler Stre
 	ts := &activeTurnState{
 		ctx:           ctx,
 		handler:       handler,
+		done:          make(chan struct{}),
 		seenToolCalls: make(map[string]bool),
 	}
 
@@ -979,6 +1061,7 @@ func (s *agySession) PromptTurn(ctx context.Context, prompt string, handler Stre
 			s.activeTurn = nil
 		}
 		s.turnMu.Unlock()
+		close(ts.done)
 	}()
 
 	params := map[string]any{
@@ -1037,7 +1120,7 @@ type acpSessionUpdateParams struct {
 		SessionUpdate string          `json:"sessionUpdate"`
 		Title         string          `json:"title,omitempty"`
 		MessageID     string          `json:"messageId,omitempty"`
-		Content       json.RawMessage `json:"content,omitempty"`
+		Content       rawJSONSlice    `json:"content,omitempty"`
 		ToolCallID    string          `json:"toolCallId,omitempty"`
 		Name          string          `json:"name,omitempty"`
 		Status        string          `json:"status,omitempty"`
@@ -1053,13 +1136,114 @@ type acpSessionUpdateParams struct {
 	} `json:"update"`
 }
 
-func extractACPTextContent(raw json.RawMessage) string {
+// fastExtractTextField parses flat JSON objects with simple unescaped string fields
+// (e.g. {"type":"text","text":"..."}) without reflection or a nested json.Unmarshal.
+// Any escape sequence, nested value, duplicate "text" key, or invalid UTF-8 falls back to encoding/json.
+func fastExtractTextField(trimmed []byte) (string, bool) {
+	n := len(trimmed)
+	if n < 2 || trimmed[0] != '{' || trimmed[n-1] != '}' {
+		return "", false
+	}
+	i := 1
+	skipWS := func() {
+		for i < n {
+			switch trimmed[i] {
+			case ' ', '\t', '\n', '\r':
+				i++
+			default:
+				return
+			}
+		}
+	}
+	scanSimpleString := func() ([]byte, bool) {
+		if i >= n || trimmed[i] != '"' {
+			return nil, false
+		}
+		i++
+		start := i
+		for i < n {
+			c := trimmed[i]
+			if c == '"' {
+				res := trimmed[start:i]
+				i++
+				return res, true
+			}
+			if c == '\\' || c < 0x20 {
+				return nil, false
+			}
+			i++
+		}
+		return nil, false
+	}
+
+	skipWS()
+	if i < n && trimmed[i] == '}' {
+		i++
+		skipWS()
+		return "", i == n
+	}
+
+	var textBytes []byte
+	foundText := false
+	for {
+		key, ok := scanSimpleString()
+		if !ok {
+			return "", false
+		}
+		skipWS()
+		if i >= n || trimmed[i] != ':' {
+			return "", false
+		}
+		i++
+		skipWS()
+		val, ok := scanSimpleString()
+		if !ok {
+			return "", false
+		}
+		if string(key) == "text" {
+			if foundText {
+				return "", false
+			}
+			foundText = true
+			textBytes = val
+		}
+		skipWS()
+		if i >= n {
+			return "", false
+		}
+		if trimmed[i] == ',' {
+			i++
+			skipWS()
+			continue
+		}
+		if trimmed[i] == '}' {
+			i++
+			skipWS()
+			if i != n {
+				return "", false
+			}
+			if !foundText {
+				return "", true
+			}
+			if !utf8.Valid(textBytes) {
+				return "", false
+			}
+			return string(textBytes), true
+		}
+		return "", false
+	}
+}
+
+func extractACPTextContent(raw []byte) string {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return ""
 	}
 	switch trimmed[0] {
 	case '{':
+		if txt, ok := fastExtractTextField(trimmed); ok {
+			return txt
+		}
 		var obj struct {
 			Text string `json:"text"`
 		}
@@ -1078,6 +1262,19 @@ func extractACPTextContent(raw json.RawMessage) string {
 			return sb.String()
 		}
 	case '"':
+		if len(trimmed) >= 2 && trimmed[len(trimmed)-1] == '"' {
+			inner := trimmed[1 : len(trimmed)-1]
+			simple := true
+			for _, c := range inner {
+				if c == '\\' || c == '"' || c < 0x20 {
+					simple = false
+					break
+				}
+			}
+			if simple && utf8.Valid(inner) {
+				return string(inner)
+			}
+		}
 		var str string
 		if err := json.Unmarshal(trimmed, &str); err == nil {
 			return str
@@ -1091,7 +1288,10 @@ func (s *agySession) handleSessionUpdate(rawParams json.RawMessage) {
 	if err := json.Unmarshal(rawParams, &p); err != nil {
 		return
 	}
+	s.applySessionUpdate(&p)
+}
 
+func (s *agySession) applySessionUpdate(p *acpSessionUpdateParams) {
 	s.turnMu.Lock()
 	ts := s.activeTurn
 	if ts == nil {
@@ -1260,6 +1460,13 @@ func (s *agySession) handleServerRequest(msg rpcMessage) {
 
 	waitCh := make(chan bool, 1)
 	s.permMu.Lock()
+	// Re-check after acquiring permMu so a concurrent SetAutonomy(FullAuto) cannot
+	// finish draining pendingPerm right before we register waitCh.
+	if s.getAutonomy() == AutonomyFullAuto {
+		s.permMu.Unlock()
+		_ = s.replyPermission(msg.ID, allowOptID)
+		return
+	}
 	s.pendingPerm[reqIDStr] = waitCh
 	s.permMu.Unlock()
 
@@ -1414,7 +1621,7 @@ func (s *agySession) ResolvePermission(_ context.Context, requestID string, allo
 }
 
 // CancelTurn sends `session/cancel` and terminates the process group if it does not stop within grace period.
-func (s *agySession) CancelTurn(_ context.Context) error {
+func (s *agySession) CancelTurn(ctx context.Context) error {
 	sid := s.ProviderSessionID()
 	if sid != "" {
 		_ = s.notifyRPC("session/cancel", map[string]any{"sessionId": sid})
@@ -1425,22 +1632,58 @@ func (s *agySession) CancelTurn(_ context.Context) error {
 		grace = 3 * time.Second
 	}
 
-	// Watch if activeTurn finishes within grace period; if not, terminate process group.
-	deadline := time.Now().Add(grace)
-	for time.Now().Before(deadline) {
-		s.turnMu.Lock()
-		busy := s.activeTurn != nil
-		s.turnMu.Unlock()
-		if !busy {
-			return nil
-		}
+	s.turnMu.Lock()
+	ts := s.activeTurn
+	var turnDone <-chan struct{}
+	if ts != nil {
+		turnDone = ts.done
+	}
+	s.turnMu.Unlock()
+	if ts == nil {
+		return nil
+	}
+
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+
+	if turnDone != nil {
 		select {
+		case <-turnDone:
+			return nil
 		case <-s.waitDone:
 			return nil
-		case <-time.After(25 * time.Millisecond):
+		case <-ctxDone:
+			return ctx.Err()
+		case <-timer.C:
+		}
+	} else {
+		ticker := time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			s.turnMu.Lock()
+			busy := s.activeTurn != nil
+			s.turnMu.Unlock()
+			if !busy {
+				return nil
+			}
+			select {
+			case <-s.waitDone:
+				return nil
+			case <-ctxDone:
+				return ctx.Err()
+			case <-timer.C:
+				goto checkBusy
+			case <-ticker.C:
+			}
 		}
 	}
 
+checkBusy:
 	s.turnMu.Lock()
 	stillBusy := s.activeTurn != nil
 	s.turnMu.Unlock()

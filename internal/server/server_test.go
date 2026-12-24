@@ -1290,22 +1290,25 @@ func TestHTTPContinuousTeamRunAutonomyOnCompletedQAAnswersAndSecondTask(t *testi
 	}
 
 	// 5. Verify embedded Web UI static assets include continuous Team Room textarea, Continue / Send, and run_continued divider.
-	appJSReq, _ := http.NewRequest(http.MethodGet, env.baseURL+"/static/app.js", nil)
-	appJSResp, err := client.Do(appJSReq)
-	if err != nil {
-		t.Fatalf("GET /static/app.js: %v", err)
-	}
-	appJSBytes, _ := io.ReadAll(appJSResp.Body)
-	appJSResp.Body.Close()
-	appJSText := string(appJSBytes)
-	for _, needle := range []string{
-		`<textarea id="run-msg-input"`,
-		`Продолжить`,
-		`run_continued`,
-		`ready / waiting_user`,
+	for path, needles := range map[string][]string{
+		"/static/app.js":         {"run_continued", "./views/room.js", "./actions.js", "./submissions.js"},
+		"/static/views/room.js":  {`<textarea id="run-msg-input"`, "Продолжить", "ready / waiting_user"},
+		"/static/actions.js":     {"bindActions"},
+		"/static/submissions.js": {"bindSubmissions"},
 	} {
-		if !strings.Contains(appJSText, needle) {
-			t.Fatalf("expected %q in embedded /static/app.js", needle)
+		resp, err := client.Get(env.baseURL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s: %s, read error %v", path, resp.Status, err)
+		}
+		for _, needle := range needles {
+			if !bytes.Contains(body, []byte(needle)) {
+				t.Fatalf("expected %q in embedded %s", needle, path)
+			}
 		}
 	}
 }

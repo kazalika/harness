@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -16,8 +15,6 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
-
-	"golang.org/x/sys/unix"
 
 	"harness/internal/adapter"
 	"harness/internal/config"
@@ -411,7 +408,7 @@ func (e *cliEnv) cmdUp(ctx context.Context, args []string, defaultOpen bool) int
 	}
 
 	ln, err := srv.Listen()
-	for n := 0; hot && n < 5 && errors.Is(err, unix.EADDRINUSE); n++ {
+	for n := 0; hot && n < 5 && isAddrInUse(err); n++ {
 		time.Sleep(50 * time.Millisecond)
 		ln, err = srv.Listen()
 	}
@@ -462,9 +459,11 @@ func (e *cliEnv) cmdUp(ctx context.Context, args []string, defaultOpen bool) int
 		}
 		eng.Close()
 		env := append(os.Environ(), "HARNESS_HOT_RESTART=1", "HARNESS_HOT_PORT="+strconv.Itoa(srv.Port()))
-		err = unix.Exec(path, os.Args, env)
-		fmt.Fprintln(e.stderr, "hot restart:", err)
-		return 1
+		if err = hotRestartExec(path, os.Args, env); err != nil {
+			fmt.Fprintln(e.stderr, "hot restart:", err)
+			return 1
+		}
+		return 0
 	case <-ctx.Done():
 		fmt.Fprintf(e.stdout, "\nShutting down Harness daemon...\n")
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

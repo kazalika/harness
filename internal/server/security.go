@@ -21,6 +21,9 @@ const (
 
 	// SessionCookieName is the HttpOnly, SameSite=Strict session cookie for local Web UI clients.
 	SessionCookieName = "harness_session"
+
+	// maxBrowserSessions bounds in-memory browser session cookies to prevent unbounded growth (SEC-05).
+	maxBrowserSessions = 128
 )
 
 func setHTMLSecurityHeaders(w http.ResponseWriter) {
@@ -46,8 +49,23 @@ func (s *Server) createSession() (string, error) {
 		return "", fmt.Errorf("generate session id: %w", err)
 	}
 	sid := hex.EncodeToString(raw[:])
+	now := time.Now().UTC()
 	s.sessionsMu.Lock()
-	s.sessions[sid] = time.Now().UTC()
+	for len(s.sessions) >= maxBrowserSessions {
+		var oldestID string
+		var oldestTime time.Time
+		for k, created := range s.sessions {
+			if oldestID == "" || created.Before(oldestTime) {
+				oldestID = k
+				oldestTime = created
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(s.sessions, oldestID)
+	}
+	s.sessions[sid] = now
 	s.sessionsMu.Unlock()
 	return sid, nil
 }
@@ -114,7 +132,33 @@ func (s *Server) handleAuthBootstrap(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
+func (s *Server) rejectCrossOriginBrowserRequest(w http.ResponseWriter, r *http.Request) bool {
+	// Cross-Port Cookie Leakage & CSRF defense on 127.0.0.1 (applies to ALL methods, including GET, SSE, and logout).
+	// Browsers share cookies across ports on 127.0.0.1/localhost and classify another port (e.g. 127.0.0.1:3000)
+	// as `Sec-Fetch-Site: same-site` (NOT `same-origin`).
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+		allowDirectNav := (r.Method == http.MethodGet || r.Method == http.MethodHead) && sfs == "none"
+		if sfs != "same-origin" && !allowDirectNav {
+			writeJSONError(w, http.StatusForbidden, fmt.Sprintf("forbidden: cross-port or cross-site request rejected (Sec-Fetch-Site=%s)", sfs))
+			return true
+		}
+	}
+
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if !s.isAllowedOrigin(origin, r.Host) {
+			writeJSONError(w, http.StatusForbidden, "forbidden: Origin does not match local Harness server port")
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	if s.rejectCrossOriginBrowserRequest(w, r) {
+		return
+	}
 	if c, err := r.Cookie(SessionCookieName); err == nil && c.Value != "" {
 		s.sessionsMu.Lock()
 		delete(s.sessions, strings.TrimSpace(c.Value))
@@ -156,22 +200,9 @@ func (s *Server) withAPISecurity(next http.Handler) http.Handler {
 			return
 		}
 
-		// 3. Cross-Port Cookie Leakage & CSRF defense on 127.0.0.1 (applies to ALL methods, including GET and SSE!).
-		// Browsers share cookies across ports on 127.0.0.1/localhost and classify another port (e.g. 127.0.0.1:3000)
-		// as `Sec-Fetch-Site: same-site` (NOT `same-origin`).
-		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
-			allowDirectNav := (r.Method == http.MethodGet || r.Method == http.MethodHead) && sfs == "none"
-			if sfs != "same-origin" && !allowDirectNav {
-				writeJSONError(w, http.StatusForbidden, fmt.Sprintf("forbidden: cross-port or cross-site request rejected (Sec-Fetch-Site=%s)", sfs))
-				return
-			}
-		}
-
-		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-			if !s.isAllowedOrigin(origin, r.Host) {
-				writeJSONError(w, http.StatusForbidden, "forbidden: Origin does not match local Harness server port")
-				return
-			}
+		// 3. Cross-Port Cookie Leakage & CSRF defense on 127.0.0.1.
+		if s.rejectCrossOriginBrowserRequest(w, r) {
+			return
 		}
 
 		next.ServeHTTP(w, r)

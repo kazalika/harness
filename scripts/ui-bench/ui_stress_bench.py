@@ -53,6 +53,17 @@ MULTI_LINE_GOAL = (
 USER_FOLLOWUP_TEXT = "Добавь проверку стресс-списка на 24 рана и недельной квоты Codex."
 
 
+def stamp_run(run, events):
+    """Spread synthetic history over four minutes ending at the latest snapshot."""
+    end = datetime.now(timezone.utc).replace(microsecond=0)
+    duration = timedelta(minutes=4)
+    start = end - duration
+    run.update(created_at=start.isoformat(), started_at=start.isoformat(),
+               updated_at=end.isoformat(), metrics={"wall_time_ms": 240000})
+    for i, event in enumerate(events, 1):
+        event["timestamp"] = (start + duration * i / len(events)).isoformat()
+
+
 def write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

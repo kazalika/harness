@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
-from ui_stress_bench import ensure_playwright_env, start_mocked_daemon, write_json, write_jsonl
+from ui_stress_bench import ensure_playwright_env, start_mocked_daemon, stamp_run, write_json, write_jsonl
 
 RUN = "run_stream_bench"
 PATH = "/api/runs/" + RUN
@@ -18,13 +18,13 @@ FEED = "#run-feed-stream"
 
 def seed(home):
     folder = home / "state" / "runs" / RUN
-    write_json(folder / "run.json", {
+    record = {
         "id": RUN, "team_id": "stream", "goal": "Streaming benchmark", "status": "running",
         "entry_agent_id": AGENTS[0], "agents": {
             a: {"agent_id": a, "model": f"Model {i}", "status": "thinking"}
             for i, a in enumerate(AGENTS)
         },
-    })
+    }
     events = []
 
     def add(kind, **payload):
@@ -41,6 +41,8 @@ def seed(home):
                 add("text_delta", text="answer ")
             add("turn_completed", text=f"Answer {turn}", usage={"total_tokens": 50})
     add("agent_asked_user", question="Ready?")
+    stamp_run(record, events)
+    write_json(folder / "run.json", record)
     write_jsonl(folder / "events.jsonl", events)
     return len(events)
 
@@ -74,6 +76,9 @@ def check_jump(page):
     assert jump.is_hidden()
     scroll(threshold + 1)
     assert jump.is_visible()
+    clearance = feed.evaluate("""f => f.getBoundingClientRect().bottom -
+        f.nextElementSibling.firstElementChild.getBoundingClientRect().bottom""")
+    assert clearance >= 10, clearance
     jump.click()
     assert jump.is_hidden() and feed.evaluate("f=>f.scrollHeight-f.clientHeight-f.scrollTop <= 1")
     scroll(threshold + 10)
@@ -125,6 +130,9 @@ def exercise(page, url, count):
     elapsed = round(1000 * (time.monotonic() - start))
     assert elapsed < 2000, elapsed
     assert page.locator(".canvas .node").count() == 7
+    role_px = page.locator(".canvas .node .t-role").evaluate_all("""roles =>
+        Math.min(...roles.map(r => parseFloat(getComputedStyle(r).fontSize)*r.getScreenCTM().a))""")
+    assert role_px >= 11, role_px
     metrics = page.locator('[data-action="room-metrics"]')
     metrics.click()
     assert page.locator(".role-metrics tbody tr").count() == 7

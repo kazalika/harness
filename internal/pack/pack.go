@@ -82,6 +82,7 @@ func walk(home string, local bool, visit func(string, []byte) error) error {
 		if err != nil {
 			return err
 		}
+		name = filepath.ToSlash(name)
 		if name == "." {
 			if !d.IsDir() {
 				return fmt.Errorf("invalid home directory")

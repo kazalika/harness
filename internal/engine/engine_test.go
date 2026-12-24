@@ -23,7 +23,7 @@ import (
 	"harness/internal/store"
 )
 
-func setupTestEngine(t *testing.T, adapters ...adapter.BackendAdapter) (*Engine, *config.Workspace, *store.Store, *httptest.Server) {
+func setupTestEngine(t testing.TB, adapters ...adapter.BackendAdapter) (*Engine, *config.Workspace, *store.Store, *httptest.Server) {
 	t.Helper()
 	home := t.TempDir()
 	scratchDir := filepath.Join(t.TempDir(), "HarnessWorkspaces")
@@ -612,6 +612,16 @@ func TestManagedGitWorktreeCrashRecoveryAndBenchmark(t *testing.T) {
 	}
 	runGit("add", ".")
 	runGit("commit", "-m", "initial")
+
+	for _, ref := range []string{"--detach", " -f", "HEAD:main.go", "missing"} {
+		if _, _, err := CreateManagedWorktree(context.Background(), repoDir, t.TempDir(), "test", "bad", ref); err == nil {
+			t.Fatalf("accepted invalid base_ref %q", ref)
+		}
+	}
+	path, _, err := CreateManagedWorktree(context.Background(), repoDir, t.TempDir(), "test", "valid", "HEAD")
+	if err != nil || GitHeadCommit(path) != GitHeadCommit(repoDir) {
+		t.Fatalf("create worktree at HEAD: %s, %v", path, err)
+	}
 
 	var workerCwd string
 	var dynamicWt string
@@ -2728,5 +2738,38 @@ func TestMergeAgentSnapshotsPreservesTurnMetrics(t *testing.T) {
 			(got.Status == store.AgentStatusIdle) != (delta >= 0) {
 			t.Errorf("delta %s: %+v", delta, got)
 		}
+	}
+}
+
+func TestEngineCloseFlushesStoreJournal(t *testing.T) {
+	eng, _, st, _ := setupTestEngine(t)
+	run, err := st.CreateRun(store.RunRecord{
+		TeamID: "team-a",
+		Goal:   "Test shutdown flush",
+		Status: store.RunStatusRunning,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Append a streaming delta that uses coalesced fsync, then close Engine.
+	ev, err := st.AppendRunEvent(run.ID, "text_delta", "coder", map[string]string{"text": "tail-chunk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Engine.Close() failed: %v", err)
+	}
+	// Re-open fresh store on same state dir and verify the trailing delta persisted cleanly.
+	reopened, err := store.New(st.StateDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	events, err := reopened.ReadRunEvents(run.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Seq != ev.Seq || events[0].Type != "text_delta" {
+		t.Fatalf("expected flushed trailing text_delta after Engine.Close(), got %+v", events)
 	}
 }

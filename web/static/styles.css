@@ -1525,7 +1525,7 @@ kbd {border:1px solid var(--border-strong);padding:2px 6px;font:12px var(--font-
 }
 @media(prefers-reduced-motion:no-preference) {
   body,.sidebar,.main-stage,.feed-pane,.run-header,.feed-filter-banner,.task-brief,
-  .run-composer,.composer-inner,.agent-card,.artifacts-pane,.chat-header,.msg-card,.switch,
+  .run-composer,.composer-inner,.artifacts-pane,.chat-header,.msg-card,.switch,
   .btn,button,.nav-item,input,.goal-toggle svg {
     transition:background-color var(--motion),color var(--motion),border-color var(--motion),
       transform 180ms var(--ease),box-shadow var(--motion);
@@ -2009,9 +2009,28 @@ body:not(.metrics) .turn-metrics {display:none}
 .run-cockpit.wide {grid-template-columns:1fr}
 .wide .feed-pane,.wide [data-resize] {display:none}
 .canvas {display:flex;overflow:auto;align-items:safe center;justify-content:safe center;padding:var(--pad)}
+/* Local covers hide each edge shadow at its scroll limit, including on
+   systems with automatically hidden scrollbars. */
+.canvas {
+  scrollbar-color:var(--blue) var(--paper-2);
+  --edge:color-mix(in srgb,var(--blue) 30%,transparent);
+  --cover:linear-gradient(var(--paper),var(--paper));
+  background:
+    var(--cover) top / 100% 12px no-repeat local,
+    var(--cover) bottom / 100% 12px no-repeat local,
+    var(--cover) left / 12px 100% no-repeat local,
+    var(--cover) right / 12px 100% no-repeat local,
+    linear-gradient(to bottom,var(--edge),transparent) top / 100% 10px no-repeat,
+    linear-gradient(to top,var(--edge),transparent) bottom / 100% 10px no-repeat,
+    linear-gradient(to right,var(--edge),transparent) left / 10px 100% no-repeat,
+    linear-gradient(to left,var(--edge),transparent) right / 10px 100% no-repeat;
+}
+.canvas:focus-visible {outline:2px solid var(--blue);outline-offset:-2px}
 .plane {width:100%;max-width:1120px}
 .drawing {color:var(--blue);width:100%}
-.canvas .drawing {min-width:min(480px,100%);max-height:calc(100dvh - 275px)}
+.canvas .drawing {width:auto;max-width:none;margin-inline:auto}
+.canvas .t-data {font-size:11px}
+.canvas .plane {flex:none}
 .feed-pane {border:0}
 .feed-filter-banner {font:600 var(--sm) var(--f-ui);border-bottom:var(--border)}
 .feed-stream {font-size:var(--base);gap:14px;padding:14px var(--pad)}
@@ -2128,8 +2147,8 @@ html.resizing,html.resizing * {cursor:col-resize !important;user-select:none !im
 }
 .room-sheet {overflow:auto;min-height:0;padding:var(--pad);scrollbar-gutter:stable}
 .room-sheet .canvas {padding:var(--pad) 0 0}
-.room-sheet .drawing {max-height:calc(100dvh - 290px)}
-.room-sheet:has(.team-history) .drawing {max-height:min(370px,43dvh)}
+.room-sheet .canvas {max-height:calc(100dvh - 290px)}
+.room-sheet:has(.team-history) .canvas {max-height:min(370px,43dvh)}
 .room-sheet > h4 {margin:14px 0 8px;padding-top:10px;border-top:var(--border);color:var(--muted)}
 .room-sheet .task-brief {margin:0}
 .team-history {display:flex;flex-direction:column;gap:14px;overflow-wrap:anywhere}
@@ -2161,7 +2180,7 @@ html.resizing,html.resizing * {cursor:col-resize !important;user-select:none !im
 .actions > summary {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:24px}
 .chat-stream,.feed-stream {overflow-anchor:none}
 .jump-end {position:relative;height:0;flex:none;z-index:3}
-.jump-end button {position:absolute;left:50%;transform:translateX(-50%);bottom:6px;background:var(--paper-hi);color:var(--blue);border:1px solid currentColor}
+.jump-end button {position:absolute;left:50%;transform:translateX(-50%);bottom:12px;background:var(--paper-hi);color:var(--blue);border:1px solid currentColor}
 
 .workspace-paths {
   display:flex;

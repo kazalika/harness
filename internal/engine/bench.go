@@ -205,10 +205,7 @@ func copyWorkspaceTree(srcRoot, dstRoot string) error {
 		if err != nil || !info.Mode().IsRegular() {
 			return nil
 		}
-		if err := copyFileContents(srcPath, dstPath); err != nil {
-			return err
-		}
-		return os.Chmod(dstPath, info.Mode().Perm())
+		return copyFileContents(srcPath, dstPath, info.Mode().Perm())
 	})
 }
 

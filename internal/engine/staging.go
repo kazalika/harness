@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,18 +55,59 @@ type StagedSkill struct {
 	SkillMDPath string
 }
 
+// Reject symlinked parents below the trusted state directory, including a
+// replaced agent directory. WalkDir alone only skips links inside its root.
+func (e *Engine) checkSkillsRoot(root string) error {
+	base := filepath.Clean(e.store.StateDir())
+	rel, err := filepath.Rel(base, root)
+	if err != nil || !filepath.IsLocal(rel) || filepath.Base(root) != "skills" {
+		return fmt.Errorf("invalid staged skills path %q", root)
+	}
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		base = filepath.Join(base, part)
+		info, err := os.Lstat(base)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("invalid staged skills directory %q", base)
+		}
+	}
+	return nil
+}
+
+func (e *Engine) stageSkills(root string, ids []string) ([]StagedSkill, []string, error) {
+	if err := e.checkSkillsRoot(root); err != nil {
+		return nil, nil, err
+	}
+	return StageAgentSkills(e.ws, root, ids)
+}
+
+func (e *Engine) unlockStagedSkills(root string) {
+	if err := e.checkSkillsRoot(root); err != nil {
+		log.Printf("skip staged skills cleanup: %v", err)
+	} else if err := makeTreeWritable(root); err != nil {
+		log.Printf("unlock staged skills: %v", err)
+	}
+}
+
 // StageAgentSkills copies ONLY the skills assigned to a specific agent into targetSkillsRoot/<skill_id>
 // and locks permissions down to read/execute-only (0555 for dirs/scripts, 0444 for regular files).
 // Canonical ~/.harness/skills is NEVER passed into CLI sandboxes (§2.2 ARCHITECTURE.md).
 func StageAgentSkills(ws *config.Workspace, targetSkillsRoot string, skillIDs []string) ([]StagedSkill, []string, error) {
-	if len(skillIDs) == 0 {
-		return nil, nil, nil
+	// Removing a read-only tree only requires write access to its directories.
+	// Never walk a whole chat/run or change a file (possibly a hard link).
+	if err := makeTreeWritable(targetSkillsRoot); err != nil {
+		return nil, nil, fmt.Errorf("unlock staged skills: %w", err)
 	}
-
-	// Ensure existing staged root (if re-staging) is temporarily writable during copy.
-	makeTreeWritable(targetSkillsRoot)
 	if err := os.RemoveAll(targetSkillsRoot); err != nil {
 		return nil, nil, fmt.Errorf("clean previous staged skills %s: %w", targetSkillsRoot, err)
+	}
+	if len(skillIDs) == 0 {
+		return nil, nil, nil
 	}
 	if err := os.MkdirAll(targetSkillsRoot, 0o755); err != nil {
 		return nil, nil, fmt.Errorf("mkdir staged skills root %s: %w", targetSkillsRoot, err)
@@ -73,7 +115,7 @@ func StageAgentSkills(ws *config.Workspace, targetSkillsRoot string, skillIDs []
 
 	seen := make(map[string]bool, len(skillIDs))
 	var staged []StagedSkill
-	var dirsToLock []string
+	dirsToLock := []string{targetSkillsRoot}
 
 	for _, id := range skillIDs {
 		id = strings.TrimSpace(id)
@@ -105,9 +147,10 @@ func StageAgentSkills(ws *config.Workspace, targetSkillsRoot string, skillIDs []
 
 	// Lock directories from deepest to shallowest to 0555 (read+traverse, no write!).
 	for i := len(dirsToLock) - 1; i >= 0; i-- {
-		_ = os.Chmod(dirsToLock[i], 0o555)
+		if err := chmodStagedDir(dirsToLock[i], 0o555); err != nil {
+			return nil, nil, err
+		}
 	}
-	_ = os.Chmod(targetSkillsRoot, 0o555)
 
 	return staged, []string{targetSkillsRoot}, nil
 }
@@ -149,26 +192,23 @@ func copyDirReadOnly(srcRoot, dstRoot string) ([]string, error) {
 		inScriptsDir := strings.Contains(filepath.ToSlash(rel), "scripts/")
 		isExec := (info.Mode()&0o111 != 0) || inScriptsDir || strings.HasSuffix(d.Name(), ".sh")
 
-		if err := copyFileContents(srcPath, dstPath); err != nil {
-			return err
-		}
 		perm := os.FileMode(0o444)
 		if isExec {
 			perm = 0o555
 		}
-		return os.Chmod(dstPath, perm)
+		return copyFileContents(srcPath, dstPath, perm)
 	})
 	return createdDirs, err
 }
 
-func copyFileContents(src, dst string) error {
+func copyFileContents(src, dst string, perm os.FileMode) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
 
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o644)
 	if err != nil {
 		return err
 	}
@@ -176,18 +216,23 @@ func copyFileContents(src, dst string) error {
 		_ = out.Close()
 		return err
 	}
+	if err := out.Chmod(perm); err != nil {
+		out.Close()
+		return err
+	}
 	return out.Close()
 }
 
-func makeTreeWritable(root string) {
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+func makeTreeWritable(root string) error {
+	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return nil
+			if p == root && os.IsNotExist(err) {
+				return nil
+			}
+			return err
 		}
 		if d.IsDir() {
-			_ = os.Chmod(p, 0o700)
-		} else {
-			_ = os.Chmod(p, 0o600)
+			return chmodStagedDir(p, 0o700)
 		}
 		return nil
 	})

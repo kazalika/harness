@@ -6,10 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -20,10 +21,13 @@ var safeRecordIDRegex = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 // Store manages all local machine runtime state under $HARNESS_HOME/state/.
 type Store struct {
-	stateDir string
+	stateDir        string
+	observeMetadata func(MetadataChange)
+	chatCache       metadataCache[ChatRecord]
+	runCache        metadataCache[RunRecord]
 
 	mu           sync.Mutex
-	recordLocks  map[string]*sync.Mutex
+	recordLocks  map[string]*recordLock
 	chatJournals map[string]*eventJournal
 	runJournals  map[string]*eventJournal
 	boards       map[string]*ArtifactBoard
@@ -45,7 +49,7 @@ func New(stateDir string) (*Store, error) {
 	}
 	return &Store{
 		stateDir:     stateDir,
-		recordLocks:  make(map[string]*sync.Mutex),
+		recordLocks:  make(map[string]*recordLock),
 		chatJournals: make(map[string]*eventJournal),
 		runJournals:  make(map[string]*eventJournal),
 		boards:       make(map[string]*ArtifactBoard),
@@ -112,15 +116,32 @@ func validateRecordID(id string) error {
 	return nil
 }
 
-func (s *Store) recordLock(key string) *sync.Mutex {
+type recordLock struct {
+	mu   sync.Mutex
+	refs int // holders and waiters, protected by Store.mu
+}
+
+// Register before waiting so a concurrent delete cannot split a queue
+// across two mutexes for the same record. Reclaim even failed lookups.
+func (s *Store) lockRecord(key string) func() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	m, ok := s.recordLocks[key]
-	if !ok {
-		m = &sync.Mutex{}
+	m := s.recordLocks[key]
+	if m == nil {
+		m = &recordLock{}
 		s.recordLocks[key] = m
 	}
-	return m
+	m.refs++
+	s.mu.Unlock()
+	m.mu.Lock()
+	return func() {
+		m.mu.Unlock()
+		s.mu.Lock()
+		m.refs--
+		if m.refs == 0 {
+			delete(s.recordLocks, key)
+		}
+		s.mu.Unlock()
+	}
 }
 
 func (s *Store) publishGlobal(ev Event) {
@@ -192,45 +213,44 @@ func (s *Store) CreateChat(rec ChatRecord) (*ChatRecord, error) {
 		rec.Title = "New Chat"
 	}
 
-	lock := s.recordLock("chat:" + rec.ID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.lockRecord("chat:" + rec.ID)
+	defer unlock()
 
 	if err := os.MkdirAll(s.ChatDir(rec.ID), 0o755); err != nil {
 		return nil, fmt.Errorf("mkdir chat %s: %w", rec.ID, err)
 	}
-	if err := writeJSONAtomic(s.chatMetaPath(rec.ID), rec, 0o644); err != nil {
-		return nil, err
-	}
-	cp := cloneChatRecord(rec)
-	return &cp, nil
+	return s.commitChatUnlocked(rec.ID, &rec)
 }
 
 // GetChat loads a Single Chat record from disk.
 func (s *Store) GetChat(chatID string) (*ChatRecord, error) {
+	return s.getChat(chatID, false)
+}
+
+func (s *Store) getChat(chatID string, forList bool) (*ChatRecord, error) {
 	if err := validateRecordID(chatID); err != nil {
 		return nil, err
 	}
-	lock := s.recordLock("chat:" + chatID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.lockRecord("chat:" + chatID)
+	defer unlock()
 
-	return s.getChatUnlocked(chatID)
+	return s.getChatUnlocked(chatID, forList)
 }
 
-func (s *Store) getChatUnlocked(chatID string) (*ChatRecord, error) {
+func (s *Store) getChatUnlocked(chatID string, forList bool) (*ChatRecord, error) {
 	data, err := os.ReadFile(s.chatMetaPath(chatID))
 	if err != nil {
+		s.chatCache.forget(chatID)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w: chat %q", ErrNotFound, chatID)
 		}
 		return nil, fmt.Errorf("read chat %s: %w", chatID, err)
 	}
-	var rec ChatRecord
-	if err := json.Unmarshal(data, &rec); err != nil {
+	rec, err := s.chatCache.decode(chatID, data, forList, cloneListedChat)
+	if err != nil {
 		return nil, fmt.Errorf("parse chat %s: %w", chatID, err)
 	}
-	return &rec, nil
+	return rec, nil
 }
 
 // UpdateChat overwrites an existing Single Chat record atomically.
@@ -238,22 +258,18 @@ func (s *Store) UpdateChat(rec ChatRecord) (*ChatRecord, error) {
 	if err := validateRecordID(rec.ID); err != nil {
 		return nil, err
 	}
-	lock := s.recordLock("chat:" + rec.ID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.lockRecord("chat:" + rec.ID)
+	defer unlock()
 
 	if _, err := os.Stat(s.chatMetaPath(rec.ID)); err != nil {
+		s.chatCache.forget(rec.ID)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w: chat %q", ErrNotFound, rec.ID)
 		}
 		return nil, err
 	}
 	rec.UpdatedAt = time.Now().UTC()
-	if err := writeJSONAtomic(s.chatMetaPath(rec.ID), rec, 0o644); err != nil {
-		return nil, err
-	}
-	cp := cloneChatRecord(rec)
-	return &cp, nil
+	return s.commitChatUnlocked(rec.ID, &rec)
 }
 
 // MutateChat atomically reads, mutates, and persists a Single Chat record under a per-chat mutex.
@@ -261,11 +277,10 @@ func (s *Store) MutateChat(chatID string, fn func(*ChatRecord) error) (*ChatReco
 	if err := validateRecordID(chatID); err != nil {
 		return nil, err
 	}
-	lock := s.recordLock("chat:" + chatID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.lockRecord("chat:" + chatID)
+	defer unlock()
 
-	rec, err := s.getChatUnlocked(chatID)
+	rec, err := s.getChatUnlocked(chatID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -273,11 +288,7 @@ func (s *Store) MutateChat(chatID string, fn func(*ChatRecord) error) (*ChatReco
 		return nil, err
 	}
 	rec.UpdatedAt = time.Now().UTC()
-	if err := writeJSONAtomic(s.chatMetaPath(chatID), rec, 0o644); err != nil {
-		return nil, err
-	}
-	cp := cloneChatRecord(*rec)
-	return &cp, nil
+	return s.commitChatUnlocked(chatID, rec)
 }
 
 // ListChats returns all chats ordered by Pinned (true first), then UpdatedAt descending.
@@ -295,9 +306,12 @@ func (s *Store) ListChats() ([]ChatRecord, error) {
 		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		rec, err := s.GetChat(e.Name())
+		rec, err := s.getChat(e.Name(), true)
 		if err != nil {
 			continue
+		}
+		if out == nil {
+			out = make([]ChatRecord, 0, min(len(entries), maxCachedRecords))
 		}
 		out = append(out, *rec)
 	}
@@ -315,18 +329,23 @@ func (s *Store) DeleteChat(chatID string) error {
 	if err := validateRecordID(chatID); err != nil {
 		return err
 	}
-	lock := s.recordLock("chat:" + chatID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.lockRecord("chat:" + chatID)
+	defer unlock()
 
-	s.mu.Lock()
-	if j, ok := s.chatJournals[chatID]; ok {
-		j.closeAllSubscribers()
-		delete(s.chatJournals, chatID)
+	s.chatCache.forget(chatID)
+	j := s.chatJournal(chatID)
+	if err := j.retire(); err != nil {
+		return err
 	}
-	s.mu.Unlock()
+	err := removeAllForceWritable(s.ChatDir(chatID))
+	s.mu.Lock()
+	delete(s.chatJournals, chatID)
 
-	return removeAllForceWritable(s.ChatDir(chatID))
+	s.mu.Unlock()
+	if err == nil {
+		s.notifyMetadata("chat", chatID, true)
+	}
+	return err
 }
 
 // AppendChatEvent appends an immutable event with monotonic Seq to chats/<chat_id>/events.jsonl.
@@ -435,9 +454,8 @@ func (s *Store) CreateRun(rec RunRecord) (*RunRecord, error) {
 		rec.Agents = make(map[string]AgentStateSnapshot)
 	}
 
-	lock := s.recordLock("run:" + rec.ID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.lockRecord("run:" + rec.ID)
+	defer unlock()
 
 	runDir := s.RunDir(rec.ID)
 	for _, sub := range []string{
@@ -451,41 +469,41 @@ func (s *Store) CreateRun(rec RunRecord) (*RunRecord, error) {
 		}
 	}
 
-	if err := writeJSONAtomic(s.runMetaPath(rec.ID), rec, 0o644); err != nil {
-		return nil, err
-	}
-	cp := cloneRunRecord(rec)
-	return &cp, nil
+	return s.commitRunUnlocked(rec.ID, &rec)
 }
 
 // GetRun loads a Team Run record from disk.
 func (s *Store) GetRun(runID string) (*RunRecord, error) {
+	return s.getRun(runID, false)
+}
+
+func (s *Store) getRun(runID string, forList bool) (*RunRecord, error) {
 	if err := validateRecordID(runID); err != nil {
 		return nil, err
 	}
-	lock := s.recordLock("run:" + runID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.lockRecord("run:" + runID)
+	defer unlock()
 
-	return s.getRunUnlocked(runID)
+	return s.getRunUnlocked(runID, forList)
 }
 
-func (s *Store) getRunUnlocked(runID string) (*RunRecord, error) {
+func (s *Store) getRunUnlocked(runID string, forList bool) (*RunRecord, error) {
 	data, err := os.ReadFile(s.runMetaPath(runID))
 	if err != nil {
+		s.runCache.forget(runID)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w: run %q", ErrNotFound, runID)
 		}
 		return nil, fmt.Errorf("read run %s: %w", runID, err)
 	}
-	var rec RunRecord
-	if err := json.Unmarshal(data, &rec); err != nil {
+	rec, err := s.runCache.decode(runID, data, forList, cloneListedRun)
+	if err != nil {
 		return nil, fmt.Errorf("parse run %s: %w", runID, err)
 	}
 	if rec.Agents == nil {
 		rec.Agents = make(map[string]AgentStateSnapshot)
 	}
-	return &rec, nil
+	return rec, nil
 }
 
 // UpdateRun overwrites an existing Team Run record atomically.
@@ -493,22 +511,18 @@ func (s *Store) UpdateRun(rec RunRecord) (*RunRecord, error) {
 	if err := validateRecordID(rec.ID); err != nil {
 		return nil, err
 	}
-	lock := s.recordLock("run:" + rec.ID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.lockRecord("run:" + rec.ID)
+	defer unlock()
 
 	if _, err := os.Stat(s.runMetaPath(rec.ID)); err != nil {
+		s.runCache.forget(rec.ID)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w: run %q", ErrNotFound, rec.ID)
 		}
 		return nil, err
 	}
 	rec.UpdatedAt = time.Now().UTC()
-	if err := writeJSONAtomic(s.runMetaPath(rec.ID), rec, 0o644); err != nil {
-		return nil, err
-	}
-	cp := cloneRunRecord(rec)
-	return &cp, nil
+	return s.commitRunUnlocked(rec.ID, &rec)
 }
 
 // MutateRun atomically reads, mutates, and persists a Team Run record under a per-run mutex.
@@ -516,11 +530,10 @@ func (s *Store) MutateRun(runID string, fn func(*RunRecord) error) (*RunRecord, 
 	if err := validateRecordID(runID); err != nil {
 		return nil, err
 	}
-	lock := s.recordLock("run:" + runID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.lockRecord("run:" + runID)
+	defer unlock()
 
-	rec, err := s.getRunUnlocked(runID)
+	rec, err := s.getRunUnlocked(runID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -528,11 +541,7 @@ func (s *Store) MutateRun(runID string, fn func(*RunRecord) error) (*RunRecord, 
 		return nil, err
 	}
 	rec.UpdatedAt = time.Now().UTC()
-	if err := writeJSONAtomic(s.runMetaPath(runID), rec, 0o644); err != nil {
-		return nil, err
-	}
-	cp := cloneRunRecord(*rec)
-	return &cp, nil
+	return s.commitRunUnlocked(runID, rec)
 }
 
 // ListRuns returns all Team Runs ordered by CreatedAt descending.
@@ -550,9 +559,12 @@ func (s *Store) ListRuns() ([]RunRecord, error) {
 		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		rec, err := s.GetRun(e.Name())
+		rec, err := s.getRun(e.Name(), true)
 		if err != nil {
 			continue
+		}
+		if out == nil {
+			out = make([]RunRecord, 0, min(len(entries), maxCachedRecords))
 		}
 		out = append(out, *rec)
 	}
@@ -567,19 +579,23 @@ func (s *Store) DeleteRun(runID string) error {
 	if err := validateRecordID(runID); err != nil {
 		return err
 	}
-	lock := s.recordLock("run:" + runID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.lockRecord("run:" + runID)
+	defer unlock()
 
-	s.mu.Lock()
-	if j, ok := s.runJournals[runID]; ok {
-		j.closeAllSubscribers()
-		delete(s.runJournals, runID)
+	s.runCache.forget(runID)
+	j := s.runJournal(runID)
+	if err := j.retire(); err != nil {
+		return err
 	}
+	err := removeAllForceWritable(s.RunDir(runID))
+	s.mu.Lock()
+	delete(s.runJournals, runID)
 	delete(s.boards, runID)
 	s.mu.Unlock()
-
-	return removeAllForceWritable(s.RunDir(runID))
+	if err == nil {
+		s.notifyMetadata("run", runID, true)
+	}
+	return err
 }
 
 // AppendRunEvent appends an immutable event with monotonic Seq to runs/<run_id>/events.jsonl.
@@ -604,16 +620,15 @@ func (s *Store) RunSnapshot(runID string) (*RunRecord, []Event, error) {
 	if err := validateRecordID(runID); err != nil {
 		return nil, nil, err
 	}
-	lock := s.recordLock("run:" + runID)
-	lock.Lock()
-	defer lock.Unlock()
-	j := s.runJournal(runID)
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	rec, err := s.getRunUnlocked(runID)
+	unlock := s.lockRecord("run:" + runID)
+	defer unlock()
+	rec, err := s.getRunUnlocked(runID, false)
 	if err != nil {
 		return nil, nil, err
 	}
+	j := s.runJournal(runID)
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	events, err := j.readAfterLocked(0)
 	return rec, events, err
 }
@@ -628,18 +643,41 @@ func (s *Store) SubscribeRun(runID string, afterSeq int64) ([]Event, <-chan Even
 
 // --- Helpers ---
 
+// Preserve the original write response normalization. List responses must
+// instead preserve explicitly empty JSON arrays (including override skills).
+func cloneWriteStrings(s []string) []string { return append([]string(nil), s...) }
+
 func cloneChatRecord(r ChatRecord) ChatRecord {
-	r.ContextPaths = append([]string(nil), r.ContextPaths...)
-	r.FocusFiles = append([]string(nil), r.FocusFiles...)
-	r.Skills = append([]string(nil), r.Skills...)
-	r.PromotedRunIDs = append([]string(nil), r.PromotedRunIDs...)
+	return copyChat(r, cloneWriteStrings)
+}
+
+func cloneListedChat(r ChatRecord) ChatRecord {
+	return copyChat(r, slices.Clone[[]string])
+}
+
+func copyChat(r ChatRecord, copyStrings func([]string) []string) ChatRecord {
+	r.ContextPaths = copyStrings(r.ContextPaths)
+	r.FocusFiles = copyStrings(r.FocusFiles)
+	r.Skills = copyStrings(r.Skills)
+	r.PromotedRunIDs = copyStrings(r.PromotedRunIDs)
 	return r
 }
 
 func cloneRunRecord(r RunRecord) RunRecord {
-	r.ContextPaths = append([]string(nil), r.ContextPaths...)
-	r.FocusFiles = append([]string(nil), r.FocusFiles...)
-	r.RecommendedArtifacts = append([]string(nil), r.RecommendedArtifacts...)
+	if len(r.MemberOverrides) == 0 {
+		r.MemberOverrides = nil
+	}
+	return copyRun(r, cloneWriteStrings)
+}
+
+func cloneListedRun(r RunRecord) RunRecord {
+	return copyRun(r, slices.Clone[[]string])
+}
+
+func copyRun(r RunRecord, copyStrings func([]string) []string) RunRecord {
+	r.ContextPaths = copyStrings(r.ContextPaths)
+	r.FocusFiles = copyStrings(r.FocusFiles)
+	r.RecommendedArtifacts = copyStrings(r.RecommendedArtifacts)
 	if r.CompletedAt != nil {
 		t := *r.CompletedAt
 		r.CompletedAt = &t
@@ -652,24 +690,21 @@ func cloneRunRecord(r RunRecord) RunRecord {
 		v := *r.Metrics.LastQuotaPct
 		r.Metrics.LastQuotaPct = &v
 	}
-	if len(r.MemberOverrides) > 0 {
+	if r.MemberOverrides != nil {
 		overrides := make(map[string]RunMemberOverride, len(r.MemberOverrides))
 		for k, v := range r.MemberOverrides {
 			if v.Skills != nil {
-				skCopy := append([]string(nil), (*v.Skills)...)
+				skCopy := copyStrings(*v.Skills)
 				v.Skills = &skCopy
 			}
 			overrides[k] = v
 		}
 		r.MemberOverrides = overrides
-	} else {
-		r.MemberOverrides = nil
 	}
-	agents := make(map[string]AgentStateSnapshot, len(r.Agents))
-	for k, v := range r.Agents {
-		agents[k] = v
+	r.Agents = maps.Clone(r.Agents)
+	if r.Agents == nil {
+		r.Agents = make(map[string]AgentStateSnapshot)
 	}
-	r.Agents = agents
 	return r
 }
 
@@ -719,22 +754,4 @@ func writeBytesAtomic(targetPath string, data []byte, perm os.FileMode) error {
 	}
 	cleanup = false
 	return nil
-}
-
-func removeAllForceWritable(root string) error {
-	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			_ = os.Chmod(p, 0o700)
-		} else {
-			_ = os.Chmod(p, 0o600)
-		}
-		return nil
-	})
-	return os.RemoveAll(root)
 }

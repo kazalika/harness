@@ -250,6 +250,22 @@ function renderMarkdownSegment(text) {
   return out.join('\n');
 }
 
+// Private allowlist of local renderers. Values receive escaped text only.
+const fenceRenderers = new Map();
+const literalFence = code => `<pre><code>${code}</code></pre>`;
+
+// Keep partial fences literal during streaming. Only complete blocks can
+// ever be candidates for specialized offline rendering.
+function renderFence(language, lines, streaming) {
+  const label = escapeHTML(language || 'code') + (streaming ? ' · поток…' : '');
+  const render = streaming ? literalFence : fenceRenderers.get(language) ?? literalFence;
+  const code = escapeHTML(lines.join('\n'));
+  return '<div class="md-codeblock"><div class="md-code-header">' +
+    `<span class="md-code-lang">${label}</span>` +
+    '<button type="button" class="btn-ghost btn-xs" data-action="copy-code">Копировать</button>' +
+    `</div>${render(code)}</div>`;
+}
+
 export function renderMarkdown(rawInput) {
   const normalized = String(rawInput ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   if (!normalized.trim()) {
@@ -287,17 +303,7 @@ export function renderMarkdown(rawInput) {
     } else {
       const closeTrim = line.trim();
       if (closeTrim.startsWith(fenceMarker[0].repeat(fenceMarker.length)) && /^[`~]+$/.test(closeTrim)) {
-        const safeLang = escapeHTML(fenceLang || 'code');
-        const safeCode = escapeHTML(codeLines.join('\n'));
-        htmlParts.push(
-          `<div class="md-codeblock">` +
-            `<div class="md-code-header">` +
-              `<span class="md-code-lang">${safeLang}</span>` +
-              `<button type="button" class="btn-ghost btn-xs" data-action="copy-code">Копировать</button>` +
-            `</div>` +
-            `<pre><code>${safeCode}</code></pre>` +
-          `</div>`
-        );
+        htmlParts.push(renderFence(fenceLang, codeLines, false));
         inFence = false;
         codeLines = [];
         continue;
@@ -307,18 +313,7 @@ export function renderMarkdown(rawInput) {
   }
 
   if (inFence) {
-    // Unclosed fenced code block (common during live streaming!)
-    const safeLang = escapeHTML(fenceLang || 'code');
-    const safeCode = escapeHTML(codeLines.join('\n'));
-    htmlParts.push(
-      `<div class="md-codeblock">` +
-        `<div class="md-code-header">` +
-          `<span class="md-code-lang">${safeLang} · поток…</span>` +
-          `<button type="button" class="btn-ghost btn-xs" data-action="copy-code">Копировать</button>` +
-        `</div>` +
-        `<pre><code>${safeCode}</code></pre>` +
-      `</div>`
-    );
+    htmlParts.push(renderFence(fenceLang, codeLines, true));
   } else {
     flushMarkdown();
   }

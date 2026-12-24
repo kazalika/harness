@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -354,8 +355,16 @@ func isWSL2() bool {
 // openBrowserSafe opens url in the user's OS browser without shell metacharacter injection,
 // enforcing a short 2.5s timeout so a frozen WSL2 Windows interop bridge never hangs the CLI.
 func openBrowserSafe(url string) error {
-	if strings.TrimSpace(url) == "" {
+	url = strings.TrimSpace(url)
+	if url == "" {
 		return fmt.Errorf("empty URL")
+	}
+	if strings.ContainsAny(url, "\r\n\x00") {
+		return fmt.Errorf("invalid URL")
+	}
+	parsed, pErr := neturl.Parse(url)
+	if pErr != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return fmt.Errorf("unsupported browser URL scheme")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 	defer cancel()
@@ -364,6 +373,19 @@ func openBrowserSafe(url string) error {
 	case "darwin":
 		cmd := exec.CommandContext(ctx, "open", url)
 		return cmd.Run()
+	case "windows":
+		if rundll, err := exec.LookPath("rundll32.exe"); err == nil {
+			if err := exec.CommandContext(ctx, rundll, "url.dll,FileProtocolHandler", url).Run(); err == nil {
+				return nil
+			}
+		}
+		if ps, err := exec.LookPath("powershell.exe"); err == nil {
+			safeLiteral := "'" + strings.ReplaceAll(url, "'", "''") + "'"
+			if err := exec.CommandContext(ctx, ps, "-NoProfile", "-NonInteractive", "-Command", "Start-Process "+safeLiteral).Run(); err == nil {
+				return nil
+			}
+		}
+		return fmt.Errorf("Windows browser launch failed (open the URL above manually)")
 	case "linux":
 		if isWSL2() {
 			if wslview, err := exec.LookPath("wslview"); err == nil {

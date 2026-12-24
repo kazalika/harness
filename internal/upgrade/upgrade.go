@@ -148,7 +148,7 @@ func DownloadAndStageRelease(ctx context.Context, o Options) error {
 	} else {
 		return fmt.Errorf("invalid tag")
 	}
-	name := "harness-" + runtime.GOOS + "-" + runtime.GOARCH
+	name := releaseAssetName(runtime.GOOS, runtime.GOARCH)
 	var b strings.Builder
 	if err := fetch(ctx, root+"SHA256SUMS", &b, 64<<10); err != nil {
 		return err
@@ -172,7 +172,7 @@ func DownloadAndStageRelease(ctx context.Context, o Options) error {
 		return fmt.Errorf("missing checksum")
 	}
 	dir := filepath.Dir(o.TargetPath)
-	f, err := os.CreateTemp(dir, ".harness-*")
+	f, err := os.CreateTemp(dir, stageTempPattern)
 	if err != nil {
 		return err
 	}
@@ -205,13 +205,13 @@ func DownloadAndStageRelease(ctx context.Context, o Options) error {
 	if tagRE.MatchString(o.Tag) && "v"+v != o.Tag {
 		return fmt.Errorf("release version mismatch")
 	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
+	return replaceStagedBinary(path, o.TargetPath)
+}
+
+func releaseAssetName(goos, goarch string) string {
+	name := "harness-" + goos + "-" + goarch
+	if goos == "windows" {
+		name += ".exe"
 	}
-	defer d.Close()
-	if err = os.Rename(path, o.TargetPath); err != nil {
-		return err
-	}
-	return d.Sync()
+	return name
 }

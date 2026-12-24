@@ -16,15 +16,16 @@ import (
 const subscriberBufferSize = 256
 
 type eventJournal struct {
-	mu          sync.Mutex
-	filePath    string
-	scope       string
-	targetID    string
-	nextSeq     int64
-	initialized bool
-	subs        map[uint64]chan Event
-	nextSubID   uint64
-	onPublish   func(Event)
+	writer    journalWriter
+	mu        sync.Mutex
+	filePath  string
+	scope     string
+	targetID  string
+	nextSeq   int64
+	index     journalIndex
+	subs      map[uint64]chan Event
+	nextSubID uint64
+	onPublish func(Event)
 }
 
 func newEventJournal(filePath, scope, targetID string, onPublish func(Event)) *eventJournal {
@@ -38,72 +39,101 @@ func newEventJournal(filePath, scope, targetID string, onPublish func(Event)) *e
 	}
 }
 
-func (j *eventJournal) initLocked() error {
-	if j.initialized {
-		return nil
+// scanJournal only treats an incomplete JSON object at physical EOF as a
+// torn write. A newline commits a record boundary even if the JSON is bad.
+// A nil repair file makes snapshots read-only, including on first access.
+func scanJournal(src io.Reader, offset int64, repair *os.File, visit func(Event, int64)) error {
+	reader := bufio.NewReader(src)
+	for {
+		line, err := reader.ReadBytes('\n')
+		eof := errors.Is(err, io.EOF)
+		if err != nil && !eof {
+			return fmt.Errorf("read at offset %d: %w", offset, err)
+		}
+		if len(line) == 0 {
+			return nil
+		}
+		data := bytes.TrimSpace(line)
+		if len(data) > 0 {
+			var ev Event
+			if err := json.Unmarshal(data, &ev); err != nil {
+				if eof && data[0] == '{' && errors.Is(json.NewDecoder(bytes.NewReader(data)).Decode(new(json.RawMessage)), io.ErrUnexpectedEOF) {
+					if repair == nil {
+						return nil
+					}
+					if err := repair.Truncate(offset); err != nil {
+						return fmt.Errorf("truncate at offset %d: %w", offset, err)
+					}
+					return repair.Sync()
+				}
+				return fmt.Errorf("invalid event at offset %d: %w", offset, err)
+			}
+			if ev.Seq <= 0 {
+				return fmt.Errorf("invalid seq %d at offset %d", ev.Seq, offset)
+			}
+			visit(ev, offset)
+		}
+		if eof {
+			if repair == nil {
+				return nil
+			}
+			if _, err := repair.WriteAt([]byte{'\n'}, offset+int64(len(line))); err != nil {
+				return fmt.Errorf("terminate final record: %w", err)
+			}
+			return repair.Sync()
+		}
+		offset += int64(len(line))
 	}
-	if err := os.MkdirAll(filepath.Dir(j.filePath), 0o755); err != nil {
+}
+
+func (j *eventJournal) initLocked() error {
+	if j.writer.retired {
+		return ErrNotFound
+	}
+	if j.writer.asyncErr != nil {
+		return j.flushLocked()
+	}
+	if j.index.file != nil {
+		info, err := os.Stat(j.filePath)
+		if err != nil {
+			return err
+		}
+		if j.index.matches(info) {
+			return nil
+		}
+		if err := j.closeWriterLocked(); err != nil {
+			return err
+		}
+		j.invalidateLocked()
+	}
+	if err := os.MkdirAll(filepath.Dir(j.filePath), 0755); err != nil {
 		return fmt.Errorf("mkdir journal dir: %w", err)
 	}
-
-	f, err := os.OpenFile(j.filePath, os.O_RDWR|os.O_CREATE, 0o644)
+	f, err := os.OpenFile(j.filePath, os.O_RDWR|os.O_CREATE, 0644)
 	if err != nil {
 		return fmt.Errorf("open journal %s: %w", j.filePath, err)
 	}
-	defer f.Close()
-
-	var maxSeq int64
-	var validBytes int64
-	reader := bufio.NewReader(f)
-	for {
-		line, readErr := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) == 0 {
-				if bytes.HasSuffix(line, []byte("\n")) {
-					validBytes += int64(len(line))
-				}
-			} else if bytes.HasSuffix(line, []byte("\n")) {
-				var ev Event
-				if uErr := json.Unmarshal(trimmed, &ev); uErr == nil && ev.Seq > 0 {
-					if ev.Seq > maxSeq {
-						maxSeq = ev.Seq
-					}
-					validBytes += int64(len(line))
-				} else {
-					// Truncate corrupted trailing line from an interrupted crash write.
-					_ = f.Truncate(validBytes)
-					_ = f.Sync()
-					break
-				}
-			} else {
-				// Partial trailing line without newline: check if valid JSON, otherwise truncate.
-				var ev Event
-				if uErr := json.Unmarshal(trimmed, &ev); uErr == nil && ev.Seq > 0 {
-					if ev.Seq > maxSeq {
-						maxSeq = ev.Seq
-					}
-					_, _ = f.Seek(0, io.SeekEnd)
-					_, _ = f.Write([]byte("\n"))
-					_ = f.Sync()
-				} else {
-					_ = f.Truncate(validBytes)
-					_ = f.Sync()
-				}
-				break
-			}
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			return fmt.Errorf("scan journal %s: %w", j.filePath, readErr)
-		}
+	var idx journalIndex
+	err = scanJournal(f, 0, f, idx.add)
+	if err == nil {
+		idx.file, err = f.Stat()
 	}
-
-	j.nextSeq = maxSeq + 1
-	j.initialized = true
+	if err = errors.Join(err, f.Close()); err != nil {
+		return fmt.Errorf("scan journal %s: %w", j.filePath, err)
+	}
+	j.nextSeq = idx.maxSeq + 1
+	j.index = idx
 	return nil
+}
+
+// A failed write or sync may still have persisted a whole event. Force
+// recovery before reusing a sequence number and let readers replay the gap.
+func (j *eventJournal) invalidateLocked() {
+	j.index = journalIndex{}
+	for id, ch := range j.subs {
+		delete(j.subs, id)
+		close(ch)
+	}
 }
 
 func (j *eventJournal) append(eventType, agentID string, payload any) (Event, error) {
@@ -129,6 +159,10 @@ func (j *eventJournal) append(eventType, agentID string, payload any) (Event, er
 		return Event{}, err
 	}
 
+	if j.nextSeq <= 0 {
+		j.mu.Unlock()
+		return Event{}, fmt.Errorf("journal %s: sequence exhausted", j.filePath)
+	}
 	ev := Event{
 		Seq:       j.nextSeq,
 		Timestamp: time.Now().UTC(),
@@ -146,33 +180,20 @@ func (j *eventJournal) append(eventType, agentID string, payload any) (Event, er
 	}
 	encoded = append(encoded, '\n')
 
-	f, err := os.OpenFile(j.filePath, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
-	if err != nil {
+	if err := j.persistLocked(ev, encoded); err != nil {
 		j.mu.Unlock()
-		return Event{}, fmt.Errorf("open journal for append %s: %w", j.filePath, err)
+		return Event{}, err
 	}
-	if _, err := f.Write(encoded); err != nil {
-		_ = f.Close()
-		j.mu.Unlock()
-		return Event{}, fmt.Errorf("write journal %s: %w", j.filePath, err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		j.mu.Unlock()
-		return Event{}, fmt.Errorf("fsync journal %s: %w", j.filePath, err)
-	}
-	if err := f.Close(); err != nil {
-		j.mu.Unlock()
-		return Event{}, fmt.Errorf("close journal %s: %w", j.filePath, err)
-	}
-
 	j.nextSeq++
 
-	for _, ch := range j.subs {
+	for id, ch := range j.subs {
 		select {
 		case ch <- ev:
 		default:
-			// Slow consumer: drop live push; client can recover via Last-Event-ID (ReadAfter).
+			// Never send a later ID across a gap. Buffered events remain
+			// readable before EOF, then EventSource resumes from disk.
+			delete(j.subs, id)
+			close(ch)
 		}
 	}
 	onPublish := j.onPublish
@@ -194,6 +215,9 @@ func (j *eventJournal) readAfter(afterSeq int64) ([]Event, error) {
 }
 
 func (j *eventJournal) readAfterLocked(afterSeq int64) ([]Event, error) {
+	if err := j.flushLocked(); err != nil {
+		return nil, err
+	}
 	f, err := os.Open(j.filePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -204,26 +228,25 @@ func (j *eventJournal) readAfterLocked(afterSeq int64) ([]Event, error) {
 	defer f.Close()
 
 	var events []Event
-	reader := bufio.NewReader(f)
-	for {
-		line, readErr := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) > 0 {
-				var ev Event
-				if err := json.Unmarshal(trimmed, &ev); err == nil {
-					if ev.Seq > afterSeq {
-						events = append(events, ev)
-					}
-				}
-			}
+	offset := j.index.offset(afterSeq)
+	if offset > 0 {
+		info, err := f.Stat()
+		if err != nil {
+			return nil, err
 		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			return nil, fmt.Errorf("read journal %s: %w", j.filePath, readErr)
+		if !j.index.matches(info) {
+			offset = 0
+		} else if _, err = f.Seek(offset, io.SeekStart); err != nil {
+			return nil, err
 		}
+	}
+	err = scanJournal(f, offset, nil, func(ev Event, _ int64) {
+		if ev.Seq > afterSeq {
+			events = append(events, ev)
+		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read journal %s: %w", j.filePath, err)
 	}
 	return events, nil
 }
@@ -233,6 +256,9 @@ func (j *eventJournal) subscribe(afterSeq int64) ([]Event, <-chan Event, func(),
 	defer j.mu.Unlock()
 
 	if err := j.initLocked(); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := j.flushLocked(); err != nil {
 		return nil, nil, nil, err
 	}
 	var replay []Event
@@ -262,13 +288,4 @@ func (j *eventJournal) subscribe(afterSeq int64) ([]Event, <-chan Event, func(),
 	}
 
 	return replay, ch, cancel, nil
-}
-
-func (j *eventJournal) closeAllSubscribers() {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	for id, ch := range j.subs {
-		delete(j.subs, id)
-		close(ch)
-	}
 }
