@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1553,8 +1554,13 @@ func TestFilePeek(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	symlinksOK := true
 	for name, dest := range map[string]string{"link": "../outside", "up": "..", "secret": ".env", "ok": "src/a.go"} {
 		if err := os.Symlink(dest, filepath.Join(root, name)); err != nil {
+			if runtime.GOOS == "windows" {
+				symlinksOK = false
+				break
+			}
 			t.Fatal(err)
 		}
 	}
@@ -1565,8 +1571,14 @@ func TestFilePeek(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Symlink(filepath.Join(parent, "outside"), filepath.Join(extra, "escape")); err != nil {
-		t.Fatal(err)
+	if symlinksOK {
+		if err := os.Symlink(filepath.Join(parent, "outside"), filepath.Join(extra, "escape")); err != nil {
+			if runtime.GOOS == "windows" {
+				symlinksOK = false
+			} else {
+				t.Fatal(err)
+			}
+		}
 	}
 	c, err := env.st.CreateChat(store.ChatRecord{Cwd: root, ContextPaths: []string{extra, focus}, FocusFiles: []string{focus}})
 	if err != nil {
@@ -1577,16 +1589,41 @@ func TestFilePeek(t *testing.T) {
 		t.Fatal(err)
 	}
 	chat, run := "chat_id="+c.ID, "run_id="+r.ID
-	for _, tc := range []struct {
+	cases := []struct {
 		scope, path string
 		want        int
 	}{
-		{chat, filepath.Join(extra, "doc"), 200}, {chat, focus, 200}, {chat, filepath.Join(extra, "escape"), 403}, {chat, filepath.Join(extra, ".envdev"), 403}, {run, focus, 403},
-		{chat, "src/a.go", 200}, {chat, filepath.Join(root, "src/a.go"), 200}, {run, "ok", 200},
-		{chat, "../outside", 403}, {chat, filepath.Join(parent, "outside"), 403}, {chat, "link", 403}, {chat, "up/outside", 403},
-		{chat, "secret", 403}, {chat, ".env", 403}, {chat, "config/.env.local", 403}, {chat, ".git/config", 403}, {chat, "local.yaml", 403}, {chat, "x.PEM", 403},
-		{chat, "src", 400}, {chat, "binary", 415}, {chat, "large", 200}, {chat, "", 400}, {"", "ok", 400}, {chat + "&" + run, "ok", 400}, {"chat_id=missing", "ok", 404}, {chat, "missing", 404}, {chat, "unauthorized", 401},
-	} {
+		{chat, filepath.Join(extra, "doc"), 200}, {chat, focus, 200}, {chat, filepath.Join(extra, ".envdev"), 403}, {run, focus, 403},
+		{chat, "src/a.go", 200}, {chat, filepath.Join(root, "src/a.go"), 200},
+		{chat, "../outside", 403}, {chat, filepath.Join(parent, "outside"), 403},
+		{chat, ".env", 403}, {chat, "config/.env.local", 403}, {chat, ".git/config", 403}, {chat, "local.yaml", 403}, {chat, "x.PEM", 403},
+		{chat, "src", 400}, {chat, "binary", 415}, {chat, "large", 200}, {chat, "", 400}, {"", "src/a.go", 400}, {chat + "&" + run, "src/a.go", 400}, {"chat_id=missing", "src/a.go", 404}, {chat, "missing", 404}, {chat, "unauthorized", 401},
+	}
+	if symlinksOK {
+		cases = append(cases,
+			struct {
+				scope, path string
+				want        int
+			}{chat, filepath.Join(extra, "escape"), 403},
+			struct {
+				scope, path string
+				want        int
+			}{run, "ok", 200},
+			struct {
+				scope, path string
+				want        int
+			}{chat, "link", 403},
+			struct {
+				scope, path string
+				want        int
+			}{chat, "up/outside", 403},
+			struct {
+				scope, path string
+				want        int
+			}{chat, "secret", 403},
+		)
+	}
+	for _, tc := range cases {
 		t.Run(tc.scope+"/"+tc.path, func(t *testing.T) {
 			req, err := http.NewRequest("GET", env.baseURL+"/api/files/peek?"+tc.scope+"&path="+url.QueryEscape(tc.path), nil)
 			if err != nil {
@@ -1736,7 +1773,17 @@ func TestRunDetailSnapshotAndSSEResume(t *testing.T) {
 	if err := os.WriteFile(file, journal.Bytes(), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	d := detail("")
+	tail := detail("")
+	if tail.TotalEvents != seq/2 || tail.LastSeq != seq || tail.OldestSeq != seq-998 || !tail.HasMore || len(tail.Events) != 1 || tail.Events[0].Seq != seq {
+		t.Fatalf("default tail cursors: %+v", tail)
+	}
+	pageBody := get(fmt.Sprintf("%s/events_page?before_seq=%d", path, tail.OldestSeq))
+	defer pageBody.Close()
+	var page server.EventsPageResponse
+	if err := json.NewDecoder(pageBody).Decode(&page); err != nil || page.OldestSeq != seq-1598 || page.NewestSeq != seq-1000 || page.LastSeq != seq || !page.HasMore || len(page.Events) != 1 || page.Events[0].Seq != page.NewestSeq {
+		t.Fatalf("page: %+v %v", page, err)
+	}
+	d := detail("?tail_limit=0")
 	if d.ID != run.ID || d.Goal != run.Goal || d.LastSeq != seq || len(d.Events) != 10 {
 		t.Fatalf("snapshot id=%q goal=%q cursor=%d events=%d", d.ID, d.Goal, d.LastSeq, len(d.Events))
 	}
@@ -1780,6 +1827,20 @@ func TestRunDetailSnapshotAndSSEResume(t *testing.T) {
 		}
 	}
 
+	env.st.SetJournalRotateBytes(1)
+	if _, err = env.st.AppendRunEvent(run.ID, "permission_requested", "b", map[string]string{"request_id": "req"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = env.st.AppendRunEvent(run.ID, "agent_asked_user", "b", map[string]string{"question": "port?"}); err != nil {
+		t.Fatal(err)
+	}
+	appendMessage()
+	for _, query := range []string{"?events=0", "?tail_limit=1"} {
+		p := detail(query)
+		if p.LastSeq != seq+5 || len(p.PendingPermissions) != 1 || p.PendingPermissions[0].RequestID != "req" || len(p.PendingQuestions) != 1 || p.PendingQuestions[0].Question != "port?" {
+			t.Fatalf("pending requests missing %s: %+v", query, p)
+		}
+	}
 	chat, err := env.st.CreateChat(store.ChatRecord{})
 	if err != nil {
 		t.Fatal(err)

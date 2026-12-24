@@ -8,7 +8,9 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -72,11 +74,13 @@ func TestRoundTrip(t *testing.T) {
 	if !strings.HasPrefix(content(t, cfg), "# keep") {
 		t.Fatal("config overwritten")
 	}
-	for name, perm := range map[string]os.FileMode{script: 0755, "personas/coder.md": 0644} {
-		info, err := os.Stat(filepath.Join(dest, name))
-		check(t, err)
-		if info.Mode().Perm() != perm {
-			t.Fatal(info.Mode())
+	if runtime.GOOS != "windows" {
+		for name, perm := range map[string]os.FileMode{script: 0755, "personas/coder.md": 0644} {
+			info, err := os.Stat(filepath.Join(dest, name))
+			check(t, err)
+			if info.Mode().Perm() != perm {
+				t.Fatal(info.Mode())
+			}
 		}
 	}
 	check(t, Import(dest, file, fmt.Sprintf("%x", sha256.Sum256([]byte(before))), true))
@@ -136,12 +140,15 @@ func TestUnsafeOrInvalidPack(t *testing.T) {
 		t.Fatal("partial import")
 	}
 	outside := t.TempDir()
-	check(t, os.Symlink(outside, filepath.Join(home, "skills/link")))
-	if err := Import(home, archive(t, "skills/link/file", tar.TypeReg), "", true); err == nil {
-		t.Fatal("accepted destination symlink")
-	}
-	if err := Export(home, filepath.Join(t.TempDir(), Archive)); err == nil {
-		t.Fatal("export followed symlink")
+	if err := os.Symlink(outside, filepath.Join(home, "skills/link")); err == nil {
+		if err := Import(home, archive(t, "skills/link/file", tar.TypeReg), "", true); err == nil {
+			t.Fatal("accepted destination symlink")
+		}
+		if err := Export(home, filepath.Join(t.TempDir(), Archive)); err == nil {
+			t.Fatal("export followed symlink")
+		}
+	} else if runtime.GOOS != "windows" {
+		t.Fatal(err)
 	}
 }
 
@@ -155,24 +162,97 @@ func TestRejectSecrets(t *testing.T) {
 	}
 }
 
+func buildFakeGHBinary(t *testing.T, binDir string) {
+	t.Helper()
+	srcDir := t.TempDir()
+	srcPath := filepath.Join(srcDir, "main.go")
+	outPath := filepath.Join(binDir, "gh")
+	if runtime.GOOS == "windows" {
+		outPath += ".exe"
+	}
+	const code = `package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	_, err = io.Copy(out, in)
+	return err
+}
+
+func main() {
+	args := os.Args[1:]
+	if logPath := os.Getenv("LOG"); logPath != "" {
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err == nil {
+			_, _ = fmt.Fprintln(f, strings.Join(args, " "))
+			_ = f.Close()
+		}
+	}
+	if len(args) < 2 {
+		os.Exit(1)
+	}
+	switch args[0] + " " + args[1] {
+	case "repo view":
+		fmt.Println(os.Getenv("INFO"))
+	case "release view":
+		if os.Getenv("EXISTS") != "yes" {
+			os.Exit(1)
+		}
+	case "release download":
+		dir := ""
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "--dir" {
+				dir = args[i+1]
+				break
+			}
+		}
+		if dir == "" {
+			os.Exit(1)
+		}
+		src := os.Getenv("SOURCE")
+		if err := copyFile(filepath.Join(src, "harness-pack.tar.gz"), filepath.Join(dir, "harness-pack.tar.gz")); err != nil {
+			os.Exit(1)
+		}
+		if os.Getenv("SUM") == "yes" {
+			if err := copyFile(filepath.Join(src, "SHA256SUMS"), filepath.Join(dir, "SHA256SUMS")); err != nil {
+				os.Exit(1)
+			}
+		}
+	case "release create", "release edit", "release upload":
+	default:
+		os.Exit(1)
+	}
+}
+`
+	if err := os.WriteFile(srcPath, []byte(code), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("go", "build", "-o", outPath, srcPath)
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOWORK=off")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build fake gh: %v\n%s", err, string(out))
+	}
+}
+
 func TestGitHub(t *testing.T) {
 	home, bin := starter(t), t.TempDir()
-	fake := filepath.Join(bin, "gh")
-	put(t, fake, `#!/bin/sh
-set -eu
-echo "$*" >> "$LOG"
-case "$1 $2" in
- "repo view") echo "$INFO";;
- "release view") test "$EXISTS" = yes;;
- "release download")
- while [ "$1" != --dir ]; do shift; done
- /bin/cp "$SOURCE/harness-pack.tar.gz" "$2/"
- if [ "$SUM" = yes ]; then /bin/cp "$SOURCE/SHA256SUMS" "$2/"; fi;;
- "release create"|"release edit"|"release upload") ;;
- *) exit 1;;
-esac
-`)
-	check(t, os.Chmod(fake, 0755))
+	buildFakeGHBinary(t, bin)
 	log := filepath.Join(bin, "log")
 	t.Setenv("PATH", bin)
 	t.Setenv("LOG", log)
@@ -212,11 +292,37 @@ esac
 }
 
 func TestSymlinkRootsAndCRLF(t *testing.T) {
+	// Always verify CRLF SHA256SUMS handling and invalid output paths (portable across OSes).
+	t.Run("CRLFManifestAndInvalidOutputs", func(t *testing.T) {
+		srcHome := starter(t)
+		dstHome := starter(t)
+		outDir := t.TempDir()
+		file := filepath.Join(outDir, Archive)
+		check(t, Export(srcHome, file))
+		manifest := filepath.Join(outDir, sums)
+		put(t, manifest, strings.ReplaceAll(content(t, manifest), "\n", "\r\n"))
+		check(t, Import(dstHome, file, "", false))
+		if content(t, filepath.Join(dstHome, "harness.yaml")) != content(t, filepath.Join(srcHome, "harness.yaml")) {
+			t.Fatal("missing imported config")
+		}
+		check(t, Export(dstHome, filepath.Join(outDir, "new", "nested", Archive)))
+		for _, invalid := range []string{"", ".", "..", "/", outDir + "/missing/"} {
+			if err := Export(srcHome, invalid); err == nil {
+				t.Errorf("accepted output %q", invalid)
+			}
+		}
+	})
+
 	dir := t.TempDir()
 	source := filepath.Join(dir, "source")
 	dest := filepath.Join(dir, "dest")
 	out := filepath.Join(dir, "tmp")
-	check(t, os.Symlink(starter(t), source))
+	if err := os.Symlink(starter(t), source); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable on Windows without elevation: %v", err)
+		}
+		t.Fatal(err)
+	}
 	realDest := t.TempDir()
 	check(t, os.Symlink(realDest, dest))
 	check(t, os.Symlink(t.TempDir(), out))
@@ -229,11 +335,6 @@ func TestSymlinkRootsAndCRLF(t *testing.T) {
 		t.Fatal("missing imported config")
 	}
 	check(t, Export(dest, filepath.Join(out, "new", "nested", Archive)))
-	for _, invalid := range []string{"", ".", "..", "/", out + "/missing/"} {
-		if err := Export(source, invalid); err == nil {
-			t.Errorf("accepted output %q", invalid)
-		}
-	}
 	cfg := filepath.Join(realDest, "harness.yaml")
 	check(t, os.Remove(cfg))
 	check(t, os.Symlink(filepath.Join(source, "harness.yaml"), cfg))

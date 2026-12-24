@@ -72,6 +72,13 @@ func (e *Engine) StartRun(ctx context.Context, params StartRunParams) (*store.Ru
 		budgets.MaxTotalTurns = params.MaxTotalTurns
 	}
 
+	if len(team.Members) > 32 {
+		return nil, fmt.Errorf("32 active members limit reached")
+	}
+	top, err := initialTopology(team)
+	if err != nil {
+		return nil, err
+	}
 	runID := store.NewID("run")
 	agentSnapshots := make(map[string]store.AgentStateSnapshot, len(team.Members))
 	for _, m := range team.Members {
@@ -87,7 +94,12 @@ func (e *Engine) StartRun(ctx context.Context, params StartRunParams) (*store.Ru
 		if memberAutonomy == "" {
 			memberAutonomy = adapter.AutonomyWorkspaceAuto
 		}
+		if hasOv {
+			applyTopologyOverride(top, m.ID, ov)
+		}
 		agentSnapshots[effMember.ID] = store.AgentStateSnapshot{
+			Origin:      store.MemberOriginStatic,
+			Scope:       store.MemberScopePermanent,
 			AgentID:     effMember.ID,
 			PersonaID:   effMember.Persona,
 			Backend:     res.Backend,
@@ -107,6 +119,8 @@ func (e *Engine) StartRun(ctx context.Context, params StartRunParams) (*store.Ru
 
 	rec, err := e.store.CreateRun(store.RunRecord{
 		ID:                 runID,
+		Topology:           top,
+		TopologyRev:        1,
 		TeamID:             team.ID,
 		TeamName:           team.Name,
 		EntryAgentID:       team.Entry,
@@ -242,9 +256,15 @@ func (e *Engine) buildRunRuntime(
 	budgets config.TeamBudgets,
 	restoredInboxes map[string][]queuedMessage,
 ) (*runRuntime, error) {
-	topology, err := team.Adjacency()
-	if err != nil {
-		return nil, err
+	top := rec.Topology
+	if top == nil {
+		var err error
+		top, err = initialTopology(team)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		team = runTeam(team, top)
 	}
 	maxConc := budgets.MaxConcurrency
 	if maxConc <= 0 {
@@ -263,7 +283,7 @@ func (e *Engine) buildRunRuntime(
 		sourceChatID:       rec.SourceChatID,
 		orchestratedByChat: rec.OrchestratedByChat,
 		team:               team,
-		topology:           topology,
+		topology:           top.Adjacency,
 		entryID:            team.Entry,
 		goal:               rec.Goal,
 		profileSet:         rec.ProfileSet,
@@ -291,11 +311,13 @@ func (e *Engine) buildRunRuntime(
 		pairCounts:         make(map[string]int),
 		frozenPairs:        make(map[string]bool),
 		knownGitHeads:      make(map[string]string),
+		gitHeadCheckedAt:   make(map[string]time.Time),
 		watchedGitDirs:     map[string]bool{rec.Cwd: isGit},
 	}
 
 	if isGit {
 		rt.knownGitHeads[rec.Cwd] = GitHeadCommit(rec.Cwd)
+		rt.gitHeadCheckedAt[rec.Cwd] = time.Now()
 	}
 
 	initialized := false
@@ -307,13 +329,15 @@ func (e *Engine) buildRunRuntime(
 		}
 	}()
 	for _, m := range team.Members {
-		ag, err := rt.buildMemberRuntime(ctx, rec, runDir, m)
+		ag, err := rt.buildMemberRuntime(ctx, rec, runDir, m, true)
 		if err != nil {
 			return nil, err
 		}
-		if ag.effectiveCwd != rec.Cwd {
+		ag.meta = *findMember(top, m.ID)
+		if ag.effectiveCwd != rec.Cwd && !rt.watchedGitDirs[ag.effectiveCwd] {
 			rt.watchedGitDirs[ag.effectiveCwd] = true
 			rt.knownGitHeads[ag.effectiveCwd] = GitHeadCommit(ag.effectiveCwd)
+			rt.gitHeadCheckedAt[ag.effectiveCwd] = time.Now()
 		}
 		rt.agents[ag.id] = ag
 		rt.memberOrder = append(rt.memberOrder, ag.id)
@@ -331,13 +355,18 @@ func (e *Engine) buildRunRuntime(
 
 // buildMemberRuntime prepares one member before publication. The caller owns
 // the returned MCP registration and publishes the member and inbox together.
-func (rt *runRuntime) buildMemberRuntime(ctx context.Context, rec *store.RunRecord, runDir string, m config.TeamMember) (*agentRuntime, error) {
+func (rt *runRuntime) buildMemberRuntime(ctx context.Context, rec *store.RunRecord, runDir string, m config.TeamMember, register bool) (*agentRuntime, error) {
 	ov, hasOv := rec.MemberOverrides[m.ID]
 	effMember, res, err := rt.engine.resolveMemberWithOverride(rt.team, m, rec.ProfileSet, ov, hasOv)
 	if err != nil {
 		return nil, err
 	}
 
+	if meta := findMember(rec.Topology, m.ID); meta != nil && meta.Origin != store.MemberOriginStatic {
+		if _, ok := rt.engine.GetAdapter(res.Backend); !ok {
+			return nil, fmt.Errorf("unknown backend %q", res.Backend)
+		}
+	}
 	// Ephemeral Read-Only Skill Staging: ONLY skills assigned to this member!
 	agentSkillsDir := filepath.Join(runDir, "agents", effMember.ID, "skills")
 	staged, roDirs, err := rt.engine.stageSkills(agentSkillsDir, res.Skills)
@@ -357,9 +386,12 @@ func (rt *runRuntime) buildMemberRuntime(ctx context.Context, rec *store.RunReco
 	}
 
 	hasMeta := hasHarnessMetaSkill(res.Skills)
-	tok, err := rt.registerMember(effMember, hasMeta)
-	if err != nil {
-		return nil, err
+	var tok string
+	if register {
+		tok, err = rt.registerMember(effMember, hasMeta)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	prevSnap, hasSnap := rec.Agents[effMember.ID]

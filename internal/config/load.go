@@ -1163,6 +1163,7 @@ func (w *Workspace) GetTeam(id string) (*Team, bool) {
 	for i, m := range t.Members {
 		cp.Members[i] = m
 		cp.Members[i].Skills = append([]string(nil), m.Skills...)
+		cp.Members[i].AllowedSpawnPersonas = append([]string(nil), m.AllowedSpawnPersonas...)
 		cp.Members[i].MCPServers = cloneMCPAttachments(m.MCPServers)
 	}
 	return &cp, true
@@ -1186,6 +1187,7 @@ func (w *Workspace) ListTeams() []*Team {
 		for i, m := range t.Members {
 			cp.Members[i] = m
 			cp.Members[i].Skills = append([]string(nil), m.Skills...)
+			cp.Members[i].AllowedSpawnPersonas = append([]string(nil), m.AllowedSpawnPersonas...)
 			cp.Members[i].MCPServers = cloneMCPAttachments(m.MCPServers)
 		}
 		out = append(out, &cp)

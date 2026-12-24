@@ -86,8 +86,62 @@ type ChatRecord struct {
 	Usage AgentUsage `json:"usage,omitempty"`
 }
 
+const (
+	AgentStatusRetired = "retired"
+
+	MemberOriginStatic  = "static"
+	MemberOriginUser    = "user"
+	MemberOriginSpawned = "spawned"
+
+	MemberScopePermanent = "permanent"
+	MemberScopeTemporary = "temporary"
+)
+
+type RunTopologyMember struct {
+	ID                   string   `json:"id"`
+	PersonaID            string   `json:"persona_id"`
+	Tier                 string   `json:"tier,omitempty"`
+	Backend              string   `json:"backend,omitempty"`
+	Model                string   `json:"model,omitempty"`
+	Effort               string   `json:"effort,omitempty"`
+	Autonomy             string   `json:"autonomy,omitempty"`
+	WorkspaceMode        string   `json:"workspace_mode,omitempty"`
+	WorkspaceAccess      string   `json:"workspace_access,omitempty"`
+	SessionScope         string   `json:"session_scope,omitempty"`
+	ResetTurns           int      `json:"reset_turns,omitempty"`
+	CanComplete          bool     `json:"can_complete,omitempty"`
+	CanSpawn             bool     `json:"can_spawn,omitempty"`
+	MaxSpawnedChildren   int      `json:"max_spawned_children,omitempty"`
+	AllowedSpawnPersonas []string `json:"allowed_spawn_personas,omitempty"`
+	AllowRecursiveSpawn  bool     `json:"allow_recursive_spawn,omitempty"`
+	Skills               []string `json:"skills,omitempty"`
+
+	Origin       string     `json:"origin"` // "static" | "user" | "spawned"
+	Scope        string     `json:"scope"`  // "permanent" | "temporary"
+	ParentRole   string     `json:"parent_role,omitempty"`
+	TTLTurns     int        `json:"ttl_turns,omitempty"`
+	AddedAt      time.Time  `json:"added_at,omitempty"`
+	RetiredAt    *time.Time `json:"retired_at,omitempty"`
+	RetireReason string     `json:"retire_reason,omitempty"`
+	LastPeers    []string   `json:"last_peers,omitempty"` // Preserved on retirement for graph layout
+}
+
+type RunTopology struct {
+	Mode      string              `json:"mode"` // "directed" | "mesh"
+	Entry     string              `json:"entry"`
+	Members   []RunTopologyMember `json:"members"`
+	Adjacency map[string][]string `json:"adjacency"` // Active routing edges only (excludes retired)
+}
+
 // AgentStateSnapshot persists per-agent runtime state in run.json for hibernation and crash recovery.
 type AgentStateSnapshot struct {
+	Origin       string     `json:"origin,omitempty"`
+	Scope        string     `json:"scope,omitempty"`
+	ParentRole   string     `json:"parent_role,omitempty"`
+	TTLTurns     int        `json:"ttl_turns,omitempty"`
+	RetiredAt    *time.Time `json:"retired_at,omitempty"`
+	RetireReason string     `json:"retire_reason,omitempty"`
+
 	AgentUsage
 	AgentID             string    `json:"agent_id"`
 	PersonaID           string    `json:"persona_id,omitempty"`
@@ -146,6 +200,9 @@ type RunMetrics struct {
 
 // RunRecord stores metadata and state for a Team Run in state/runs/<run_id>/run.json.
 type RunRecord struct {
+	TopologyRev int          `json:"topology_rev,omitempty"`
+	Topology    *RunTopology `json:"topology,omitempty"`
+
 	AutoResumeOnBoot   bool   `json:"auto_resume_on_boot,omitempty"`
 	ID                 string `json:"id"`
 	TeamID             string `json:"team_id"`

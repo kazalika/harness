@@ -508,8 +508,8 @@ def seed_demo_state(tmp_home: Path) -> None:
             "payload": {"message_id": recipient, "from": sender, "to": recipient, "summary": f"Сверьте реализацию с архитектурой доски. {project.as_uri()}/demo.go#L10-L25"},
         })
     for kind, agent, payload in [
-        ("turn_completed", "lead", {"usage": {"input_tokens": 200, "cached_read_tokens": 180,
-                                             "thought_tokens": 10, "output_tokens": 40, "total_tokens": 250}}),
+        ("turn_completed", "architect", {"usage": {"input_tokens": 200, "cached_read_tokens": 180,
+                                                   "thought_tokens": 10, "output_tokens": 40, "total_tokens": 250}}),
         ("message_delivered", "coder", {"message_ids": ["coder"]}),
     ]:
         run_events.append({"seq": len(run_events)+1, "timestamp": now_iso, "scope":"run",

@@ -70,7 +70,23 @@ done < "$tmp/files"
 make test
 make build
 make cross
+[ -f dist/harness-windows-amd64.exe ] || { echo "Missing dist/harness-windows-amd64.exe" >&2; exit 1; }
+for pkg in $(go list ./...); do
+    GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c -o /dev/null "$pkg"
+done
 sh tests/install.sh
+# Static security and integrity check for install.ps1 (plus live execution if pwsh is available).
+[ -f install.ps1 ] || { echo "Missing install.ps1" >&2; exit 1; }
+grep -Fq "Set-StrictMode -Version Latest" install.ps1 || { echo "install.ps1 missing Set-StrictMode" >&2; exit 1; }
+grep -Fq "Get-FileHash -LiteralPath" install.ps1 || { echo "install.ps1 missing SHA-256 verification" >&2; exit 1; }
+grep -Fq "SHA256SUMS" install.ps1 || { echo "install.ps1 missing SHA256SUMS check" >&2; exit 1; }
+if grep -qiE '(Invoke-Expression|\biex\b|http://)' install.ps1; then
+    echo "Release check failed (unsafe pattern in install.ps1)" >&2
+    exit 1
+fi
+if command -v pwsh >/dev/null 2>&1; then
+    pwsh -NoProfile -ExecutionPolicy Bypass -File tests/install_windows.ps1
+fi
 export HARNESS_HOME="$tmp/home"
 ./bin/harness init
 ./bin/harness validate

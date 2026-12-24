@@ -44,6 +44,11 @@ func (e *Engine) ReconcileInterruptedRuns(_ context.Context) ([]store.RunRecord,
 			rec.Status = store.RunStatusPausedInterrupted
 			rec.PauseReason = "daemon_restarted"
 			for id, snap := range rec.Agents {
+				if m := findMember(rec.Topology, id); m != nil && m.RetiredAt != nil {
+					snap.Status, snap.RetiredAt, snap.RetireReason = store.AgentStatusRetired, m.RetiredAt, m.RetireReason
+					rec.Agents[id] = snap
+					continue
+				}
 				snap.CurrentTool = ""
 				if snap.ProviderSessionID != "" {
 					snap.Status = store.AgentStatusHibernated
@@ -72,51 +77,20 @@ func ReconstructUndeliveredMessages(st *store.Store, runID string) (map[string][
 }
 
 func reconstructUndeliveredInboxes(st *store.Store, runID string) (map[string][]queuedMessage, error) {
-	events, err := st.ReadRunEvents(runID, 0)
+	// Store seeds the projection from checkpoint.json and applies only the
+	// active suffix under one lock, even when rotation races a resume.
+	boxes, err := st.RunUndeliveredInboxes(runID)
 	if err != nil {
 		return nil, err
 	}
-
-	var queuedOrder []queuedMessage
-	deliveredSet := make(map[string]bool)
-
-	for _, ev := range events {
-		switch ev.Type {
-		case "message_queued":
+	res := make(map[string][]queuedMessage, len(boxes))
+	for agent, box := range boxes {
+		for _, raw := range box {
 			var q queuedMessage
-			if json.Unmarshal(ev.Payload, &q) == nil && q.MessageID != "" {
-				queuedOrder = append(queuedOrder, q)
+			if err = json.Unmarshal(raw, &q); err != nil {
+				return nil, err
 			}
-		case "run_wrapping_up":
-			var wrap struct {
-				Entry string `json:"discard_workers_except"`
-			}
-			if json.Unmarshal(ev.Payload, &wrap) == nil && wrap.Entry != "" {
-				keep := queuedOrder[:0]
-				for _, q := range queuedOrder {
-					if q.To == wrap.Entry && !deliveredSet[q.MessageID] {
-						keep = append(keep, q)
-					}
-				}
-				queuedOrder = keep
-				clear(deliveredSet)
-			}
-		case "message_delivered":
-			var d struct {
-				MessageIDs []string `json:"message_ids"`
-			}
-			if json.Unmarshal(ev.Payload, &d) == nil {
-				for _, id := range d.MessageIDs {
-					deliveredSet[id] = true
-				}
-			}
-		}
-	}
-
-	res := make(map[string][]queuedMessage)
-	for _, q := range queuedOrder {
-		if !deliveredSet[q.MessageID] {
-			res[q.To] = append(res[q.To], q)
+			res[agent] = append(res[agent], q)
 		}
 	}
 	// Preserve priority order (high before normal) within each agent's recovered inbox.

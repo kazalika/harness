@@ -191,20 +191,23 @@ func TestAgyCancelTurnRespectsContextAndWakesPromptly(t *testing.T) {
 }
 
 func TestAgyResolveBinaryLocalBinFallback(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("unix ~/.local/bin executable mode test")
-	}
 	fakeHome := t.TempDir()
 	localBin := filepath.Join(fakeHome, ".local", "bin")
 	if err := os.MkdirAll(localBin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	fakeAgy := filepath.Join(localBin, "agy")
-	if err := os.WriteFile(fakeAgy, []byte("#!/bin/sh\necho agy 0.0.0\n"), 0o755); err != nil {
+	binName := "agy"
+	if runtime.GOOS == "windows" {
+		binName = "agy.exe"
+	}
+	fakeAgy := filepath.Join(localBin, binName)
+	if err := os.WriteFile(fakeAgy, []byte("fake-binary"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("APPDATA", t.TempDir())
 	t.Setenv("PATH", t.TempDir()) // empty PATH
 
 	ad := NewAgyAdapter(AgyConfig{})

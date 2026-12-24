@@ -20,6 +20,32 @@ export function bindSubmissions({
     e.preventDefault();
 
     const generation = currentSession();
+    if (form.id === 'form-add-run-member' || form.id === 'form-remove-run-member') {
+      const {run,agent} = form.dataset;
+      if (run !== state.activeRunId || form.getAttribute('aria-busy') === 'true') return;
+      const data = new FormData(form);
+      const path = '/api/runs/'+encodeURIComponent(run)+'/members';
+      form.setAttribute('aria-busy','true');
+      try {
+        const updated = agent
+          ? await api(path+'/'+encodeURIComponent(agent), {method:'DELETE'})
+          : await api(path, {method:'POST', body:{
+              ...Object.fromEntries(data), role_id:data.get('role_id').trim(),
+              skills:data.getAll('skills'), peers:data.getAll('peers'), scope:'permanent',
+            }});
+        form.closest('#modal-root')?.classList.add('hidden');
+        if (generation !== currentSession() || state.activeRunId !== run) return;
+        if ((updated.topology_rev || 0) >= (state.activeRun.topology_rev || 0)) {
+          state.activeRun = updated;
+          renderMainStage();
+        }
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        form.removeAttribute('aria-busy');
+      }
+      return;
+    }
     if (form.id === 'form-context') {
       const id = form.dataset.chat;
       const clear = submitted(form.elements.context_paths);
@@ -187,6 +213,10 @@ export function bindSubmissions({
       const text = input ? input.value.trim() : '';
       if (!text) return;
       const clear = submitted(input);
+      if (state.runWindowStart != null) {
+        state.runWindowStart = null;
+        renderMainStage();
+      }
       follow();
       const runId = state.activeRun.id;
       const wasActive = isActivelyExecutingRunStatus(state.activeRun.status);

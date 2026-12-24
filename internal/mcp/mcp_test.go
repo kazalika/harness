@@ -236,3 +236,39 @@ func TestStreamableHTTPMCPProtocolAndRBAC(t *testing.T) {
 		t.Fatalf("expected lead team_complete_run via RunStdioProxy to mark run completed")
 	}
 }
+
+func (c *stubCoordinator) SpawnTeamMember(_ context.Context, _ AgentContext, args SpawnMemberArgs) error {
+	c.sentTo = args.RoleID
+	return nil
+}
+func (c *stubCoordinator) RetireTeamMember(_ context.Context, _ AgentContext, id, reason string) error {
+	c.sentTo = id
+	c.sentSummary = reason
+	return nil
+}
+
+func TestSpawnToolsAuthorization(t *testing.T) {
+	for _, a := range []AgentContext{{CanSpawn: true}, {IsTeamRun: true, CanComplete: true}, {IsTeamRun: true, CanSpawn: true}} {
+		allowed := a.IsTeamRun && a.CanSpawn
+		for name, args := range map[string]string{
+			"team_spawn_member":  `{"role_id":"helper","persona":"p","initial_task":"check"}`,
+			"team_retire_member": `{"role_id":"helper","reason":"done"}`,
+		} {
+			listed := false
+			for _, tool := range buildToolsList(a) {
+				if tool.Name == name {
+					listed = true
+				}
+			}
+			if listed != allowed {
+				t.Fatalf("unexpected tool list for %+v: %s", a, name)
+			}
+			coord := &stubCoordinator{}
+			w := httptest.NewRecorder()
+			NewServer(coord).handleToolCall(context.Background(), w, json.RawMessage("1"), a, json.RawMessage(fmt.Sprintf(`{"name":%q,"arguments":%s}`, name, args)))
+			if (coord.sentTo == "helper") != allowed || strings.Contains(w.Body.String(), `"isError":true`) == allowed {
+				t.Errorf("%+v %s: %s", a, name, w.Body)
+			}
+		}
+	}
+}

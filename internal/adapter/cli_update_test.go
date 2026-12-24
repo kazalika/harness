@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -129,10 +130,76 @@ func TestInspectCLIMissingBinary(t *testing.T) {
 	}
 }
 
-func TestAgyAndCodexInspectUpdateAndCacheInvalidation(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX shell fake CLI helper test")
+func TestFakeCLIUpdateAgyHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_FAKE_CLI_AGY") != "1" {
+		return
 	}
+	args := extractHelperArgs()
+	verFile := os.Getenv("FAKE_AGY_VER_FILE")
+	if len(args) == 0 {
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "--version":
+		b, _ := os.ReadFile(verFile)
+		fmt.Print(string(b))
+	case "update":
+		fmt.Print("\x1b[36mChecking release...\x1b[0m\n")
+		fmt.Fprint(os.Stderr, "Downloading 50%\rDownloading 100%\n")
+		_ = os.WriteFile(verFile, []byte("agy 1.1.0\n"), 0o644)
+		fmt.Print("Updated to agy 1.1.0\n")
+	case "models":
+		b, _ := os.ReadFile(verFile)
+		if strings.TrimSpace(string(b)) == "agy 1.1.0" {
+			fmt.Print("gemini-new-model\tGemini New Model\n")
+		} else {
+			fmt.Print("gemini-old-model\tGemini Old Model\n")
+		}
+	}
+	os.Exit(0)
+}
+
+func TestFakeCLIUpdateCodexHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_FAKE_CLI_CODEX") != "1" {
+		return
+	}
+	args := extractHelperArgs()
+	if len(args) == 0 {
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "--version":
+		fmt.Println("codex-cli 0.179.0")
+	case "update":
+		fmt.Println("Updating codex standalone...")
+		codexHome := os.Getenv("CODEX_HOME")
+		_ = os.WriteFile(
+			filepath.Join(codexHome, "models_cache.json"),
+			[]byte(`{"models":[{"slug":"gpt-new","display_name":"GPT New","visibility":"list","priority":1}]}`),
+			0o644,
+		)
+		fmt.Println("Done")
+	}
+	os.Exit(0)
+}
+
+func TestFakeCLIUpdateNpmHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_FAKE_CLI_NPM") != "1" {
+		return
+	}
+	fmt.Println("codex 0.179.0")
+	os.Exit(0)
+}
+
+func TestFakeCLIUpdateSlowHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_FAKE_CLI_SLOW") != "1" {
+		return
+	}
+	time.Sleep(30 * time.Second)
+	os.Exit(0)
+}
+
+func TestAgyAndCodexInspectUpdateAndCacheInvalidation(t *testing.T) {
 	tmp := t.TempDir()
 
 	// 1. Fake standalone agy CLI that upgrades version and adds a new model on `update`.
@@ -140,31 +207,8 @@ func TestAgyAndCodexInspectUpdateAndCacheInvalidation(t *testing.T) {
 	if err := os.WriteFile(agyVerFile, []byte("agy 1.0.0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	agyBin := filepath.Join(tmp, "agy")
-	agyScript := `#!/bin/sh
-case "$1" in
-  --version)
-    cat "` + agyVerFile + `"
-    ;;
-  update)
-    printf "\033[36mChecking release...\033[0m\n"
-    printf "Downloading 50%%\rDownloading 100%%\n" >&2
-    printf "agy 1.1.0\n" > "` + agyVerFile + `"
-    printf "Updated to agy 1.1.0\n"
-    ;;
-  models)
-    ver=$(cat "` + agyVerFile + `")
-    if [ "$ver" = "agy 1.1.0" ]; then
-      printf "gemini-new-model\tGemini New Model\n"
-    else
-      printf "gemini-old-model\tGemini Old Model\n"
-    fi
-    ;;
-esac
-`
-	if err := os.WriteFile(agyBin, []byte(agyScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	t.Setenv("FAKE_AGY_VER_FILE", agyVerFile)
+	agyBin := buildPortableTestHelper(t, "agy", "GO_WANT_FAKE_CLI_AGY", "TestFakeCLIUpdateAgyHelperProcess")
 
 	agy := NewAgyAdapter(AgyConfig{BinaryPath: agyBin})
 	info1, err := agy.InspectCLI(context.Background())
@@ -202,22 +246,7 @@ esac
 	if err := os.WriteFile(cacheFile, []byte(`{"models":[{"slug":"gpt-old","display_name":"GPT Old","visibility":"list","priority":1}]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	codexBin := filepath.Join(tmp, "codex")
-	codexScript := `#!/bin/sh
-case "$1" in
-  --version)
-    echo "codex-cli 0.179.0"
-    ;;
-  update)
-    echo "Updating codex standalone..."
-    printf '{"models":[{"slug":"gpt-new","display_name":"GPT New","visibility":"list","priority":1}]}' > "$CODEX_HOME/models_cache.json"
-    echo "Done"
-    ;;
-esac
-`
-	if err := os.WriteFile(codexBin, []byte(codexScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	codexBin := buildPortableTestHelper(t, "codex", "GO_WANT_FAKE_CLI_CODEX", "TestFakeCLIUpdateCodexHelperProcess")
 	codex := NewCodexAdapter(CodexConfig{BinaryPath: codexBin, RealCodexDir: codexHome})
 	mBefore, _ := codex.ListModels(context.Background())
 	if len(mBefore) != 1 || mBefore[0].ID != "gpt-old" {
@@ -231,20 +260,28 @@ esac
 		t.Fatalf("expected codex model cache invalidated after update, got %+v", mAfter)
 	}
 
-	// 3. Package-managed (npm) symlink must be refused by UpdateCLI.
+	// 3. Package-managed (npm) install must be refused by UpdateCLI.
 	npmTargetDir := filepath.Join(tmp, "node_modules", "@openai", "codex", "bin")
 	if err := os.MkdirAll(npmTargetDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	npmReal := filepath.Join(npmTargetDir, "codex")
-	if err := os.WriteFile(npmReal, []byte("#!/bin/sh\necho codex 0.179.0\n"), 0o755); err != nil {
+	npmHelper := buildPortableTestHelper(t, "codex", "GO_WANT_FAKE_CLI_NPM", "TestFakeCLIUpdateNpmHelperProcess")
+	npmHelperBytes, err := os.ReadFile(npmHelper)
+	if err != nil {
 		t.Fatal(err)
 	}
+	npmReal := writePortableHelperBytes(t, npmTargetDir, "codex", npmHelperBytes)
+	npmBinToCheck := npmReal
 	npmLink := filepath.Join(tmp, "codex-npm")
-	if err := os.Symlink(npmReal, npmLink); err != nil {
+	if runtime.GOOS == "windows" {
+		npmLink += ".exe"
+	}
+	if err := os.Symlink(npmReal, npmLink); err == nil {
+		npmBinToCheck = npmLink
+	} else if runtime.GOOS != "windows" {
 		t.Fatal(err)
 	}
-	codexNpm := NewCodexAdapter(CodexConfig{BinaryPath: npmLink})
+	codexNpm := NewCodexAdapter(CodexConfig{BinaryPath: npmBinToCheck})
 	npmInfo, _ := codexNpm.InspectCLI(context.Background())
 	if npmInfo.Origin != CLIOriginNpm || npmInfo.CanAutoUpdate || npmInfo.UpgradeHint != "npm i -g @openai/codex" {
 		t.Fatalf("unexpected npm InspectCLI: %+v", npmInfo)
@@ -253,11 +290,8 @@ esac
 		t.Fatalf("expected UpdateCLI to reject npm install, got %v", err)
 	}
 
-	// 4. Timeout kills process group promptly.
-	slowBin := filepath.Join(tmp, "slow-agy")
-	if err := os.WriteFile(slowBin, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	// 4. Timeout kills process group / Job Object promptly.
+	slowBin := buildPortableTestHelper(t, "slow-agy", "GO_WANT_FAKE_CLI_SLOW", "TestFakeCLIUpdateSlowHelperProcess")
 	slowAd := NewAgyAdapter(AgyConfig{BinaryPath: slowBin})
 	tCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()

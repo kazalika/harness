@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -204,7 +205,11 @@ members:
 	if err != nil {
 		t.Fatalf("staged run.sh missing: %v", err)
 	}
-	if stagedScriptInfo.Mode().Perm() != 0o555 {
+	if runtime.GOOS == "windows" {
+		if stagedScriptInfo.Mode().Perm()&0o222 != 0 {
+			t.Fatalf("staged run.sh must be read-only on Windows, got %o", stagedScriptInfo.Mode().Perm())
+		}
+	} else if stagedScriptInfo.Mode().Perm() != 0o555 {
 		t.Fatalf("staged run.sh expected 0555, got %o", stagedScriptInfo.Mode().Perm())
 	}
 
@@ -1087,13 +1092,45 @@ func runFakeEngineAgyACP() {
 func TestTeamCompleteRunNoFalseACPProcessExitAndSafetyTimer(t *testing.T) {
 	binDir := t.TempDir()
 	fakeBin := filepath.Join(binDir, "fake-engine-agy")
+	if runtime.GOOS == "windows" {
+		fakeBin += ".exe"
+	}
 	testExe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	script := fmt.Sprintf("#!/usr/bin/env sh\nexport GO_WANT_FAKE_ENGINE_AGY=1\nexec %q -test.run=^TestFakeAgyEngineACPSubprocessHelper$ -- \"$@\"\n", testExe)
-	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+	srcPath := filepath.Join(binDir, "main.go")
+	helperSrc := fmt.Sprintf(`package main
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+)
+
+func main() {
+	args := append([]string{"-test.run=^TestFakeAgyEngineACPSubprocessHelper$", "--"}, os.Args[1:]...)
+	cmd := exec.Command(%q, args...)
+	cmd.Env = append(os.Environ(), "GO_WANT_FAKE_ENGINE_AGY=1")
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			os.Exit(ee.ExitCode())
+		}
+		os.Exit(1)
+	}
+}
+`, testExe)
+	if err := os.WriteFile(srcPath, []byte(helperSrc), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	buildCmd := exec.Command("go", "build", "-o", fakeBin, srcPath)
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOWORK=off")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build fake-engine-agy helper: %v\n%s", err, string(out))
 	}
 
 	fakeGemini := filepath.Join(t.TempDir(), ".gemini")

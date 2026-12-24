@@ -72,6 +72,7 @@ export function connectChatSSE(chatId, afterSeq, signal, {
 }
 
 const syncRunTypes = new Set([
+  'member_added', 'member_removed', 'topology_updated',
   'run_started', 'run_continued', 'run_waiting_user', 'user_message', 'agent_hibernated', 'agent_resumed',
   'turn_started', 'turn_completed', 'turn_cancelled_or_failed',
   'permission_requested', 'permission_resolved', 'agent_asked_user',
@@ -80,7 +81,7 @@ const syncRunTypes = new Set([
 ]);
 
 export function connectRunSSE(runId, lastSeq, signal, {
-  updateRoomStatus, updateRoomMetrics, paintRunFeed, loadArtifactContent,
+  renderMainStage, updateRoomStatus, updateRoomMetrics, paintRunFeed, loadArtifactContent,
 }) {
   const path = '/api/runs/' + encodeURIComponent(runId);
   const source = new EventSource(path+'/events?after_seq='+lastSeq);
@@ -127,9 +128,16 @@ export function connectRunSSE(runId, lastSeq, signal, {
       try {
         const latest = await api(path+'?events=0', {signal});
         if (!active()) return;
+        const previous = state.activeRun;
+        if ((latest.topology_rev || 0) < (previous.topology_rev || 0)) return;
+        const changed = previous.topology_rev !== latest.topology_rev || previous.status !== latest.status;
+        state.runPendingSeq = 'pending_questions' in latest ? latest.last_seq : 0;
+        state.runPendingPermissions = latest.pending_permissions || [];
+        state.runPendingQuestions = latest.pending_questions || [];
         mergeToolCounts(latest);
         state.activeRun = latest;
         state.runArtifacts = latest.artifacts || [];
+        if (changed && state.tab === 'runs' && !state.creatingRun) renderMainStage();
         const selected = state.runArtifacts.find(a=>a.name === state.selectedArtifactName) || state.runArtifacts[0];
         if (selected && (selected.name !== state.selectedArtifact?.name || selected.revision !== state.selectedArtifact?.revision)) {
           await loadArtifactContent(runId,selected.name,false);
@@ -171,6 +179,32 @@ export function connectRunSSE(runId, lastSeq, signal, {
     if (!ev || !(ev.seq > lastSeq)) return;
     lastSeq = ev.seq;
     state.runEvents.push(ev);
+    if (ev.type === 'permission_resolved') {
+      const id = parsePayload(ev).permission?.request_id;
+      if (id) state.runPendingPermissions = state.runPendingPermissions.filter(p=>p.request_id !== id);
+    } else if (ev.type === 'user_message') {
+      const target = parsePayload(ev).to || ev.agent_id;
+      if (target) state.runPendingQuestions = state.runPendingQuestions.filter(q=>q.agent_id !== target || q.seq > ev.seq);
+    }
+    if (ev.type === 'topology_updated' || ev.type === 'member_removed') {
+      const p = parsePayload(ev);
+      const run = state.activeRun;
+      if ((p.topology_rev || 0) >= (run.topology_rev || 0)) {
+        if (p.topology?.members) {
+          run.topology = p.topology;
+          run.topology_rev = p.topology_rev;
+        } else if (ev.type === 'member_removed') {
+          const id = p.agent_id || ev.agent_id;
+          const member = run.topology?.members?.find(m=>m.id === id);
+          if (member) {
+            member.retired_at = p.retired_at || ev.timestamp;
+            member.retire_reason = p.reason;
+          }
+          if (Object.hasOwn(run.agents || {},id) && run.agents[id]) run.agents[id].status = 'retired';
+        }
+        if (state.tab === 'runs' && !state.creatingRun) renderMainStage();
+      }
+    }
 
     const delta = ev.type === 'thought_delta' || ev.type === 'text_delta';
     const tool = ev.type === 'tool_call' || ev.type === 'tool_call_update';

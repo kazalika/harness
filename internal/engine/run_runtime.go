@@ -53,6 +53,7 @@ type activeTurnObservation struct {
 	ctx               context.Context
 	cancel            context.CancelFunc
 	calledSend        bool
+	reported          bool
 	calledCompleteRun bool
 	calledAskUser     bool
 	artifactsWritten  []string
@@ -66,6 +67,10 @@ type pendingRunCompletion struct {
 }
 
 type agentRuntime struct {
+	meta              store.RunTopologyMember
+	draining          bool
+	turnDone          chan struct{}
+	turnCancel        context.CancelFunc
 	id                string
 	member            config.TeamMember
 	resolved          *config.ResolvedMember
@@ -145,6 +150,10 @@ type runRuntime struct {
 	wrapupReason          string
 	wrapupTurnsUsed       int
 	activeTurns           int
+	startingProcs         int
+	closingProcs          int
+	procChanged           chan struct{}
+	gitHeadCheckedAt      map[string]time.Time
 	totalTurns            int
 	totalToolCalls        int
 	roundBaseTurns        int
@@ -173,6 +182,9 @@ func pairKey(a, b string) string {
 func computeRunSummaryAutonomy(agents map[string]store.AgentStateSnapshot) string {
 	var common string
 	for _, snap := range agents {
+		if snap.RetiredAt != nil {
+			continue
+		}
 		raw := strings.TrimSpace(snap.Autonomy)
 		if raw == "" {
 			continue

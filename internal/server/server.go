@@ -338,10 +338,13 @@ func (s *Server) buildRoutes() http.Handler {
 	apiMux.HandleFunc("POST /api/runs/{id}/wrapup", s.handleWrapUpRun)
 	apiMux.HandleFunc("POST /api/runs/{id}/stop", s.handleStopRun)
 	apiMux.HandleFunc("POST /api/runs/{id}/autonomy", s.handleSetRunAutonomy)
+	apiMux.HandleFunc("POST /api/runs/{id}/members", s.handleAddRunMember)
+	apiMux.HandleFunc("DELETE /api/runs/{id}/members/{agentID}", s.handleRemoveRunMember)
 	apiMux.HandleFunc("POST /api/runs/{id}/members/{agentID}", s.handleUpdateRunMember)
 	apiMux.HandleFunc("POST /api/runs/{id}/permissions/{reqID}", s.handleResolveRunPermission)
 	apiMux.HandleFunc("GET /api/runs/{id}/artifacts", s.handleListRunArtifacts)
 	apiMux.HandleFunc("GET /api/runs/{id}/artifacts/{name}", s.handleGetRunArtifact)
+	apiMux.HandleFunc("GET /api/runs/{id}/events_page", s.handleRunEventsPage)
 	apiMux.HandleFunc("GET /api/runs/{id}/events", s.handleRunEventsSSE)
 
 	// Global SSE stream

@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -446,17 +447,7 @@ func runFakeAgyACPServer(_ []string) {
 
 func makeFakeAgyBinary(t *testing.T) string {
 	t.Helper()
-	binDir := t.TempDir()
-	scriptPath := filepath.Join(binDir, "fake-agy")
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-	script := fmt.Sprintf("#!/usr/bin/env sh\nexport GO_WANT_FAKE_AGY=1\nexec %q -test.run=^TestFakeAgyHelperProcess$ -- \"$@\"\n", testExe)
-	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake-agy script: %v", err)
-	}
-	return scriptPath
+	return buildPortableTestHelper(t, "fake-agy", "GO_WANT_FAKE_AGY", "TestFakeAgyHelperProcess")
 }
 
 func TestAgyAdapterProtocolIsolationPermissionsAndResume(t *testing.T) {
@@ -529,9 +520,16 @@ func TestAgyAdapterProtocolIsolationPermissionsAndResume(t *testing.T) {
 
 	// Verify isolated --gemini-dir structure
 	isoLink := filepath.Join(stateDir, "agy-gemini", "antigravity-cli")
-	dest, err := os.Readlink(isoLink)
-	if err != nil || dest != filepath.Join(fakeRealGemini, "antigravity-cli") {
-		t.Fatalf("expected symlink to fake antigravity-cli, got dest=%q err=%v", dest, err)
+	if runtime.GOOS == "windows" {
+		tok, err := os.ReadFile(filepath.Join(isoLink, "antigravity-oauth-token"))
+		if err != nil || string(tok) != "fake-oauth-present" {
+			t.Fatalf("expected synced antigravity-oauth-token on Windows, got %q err=%v", string(tok), err)
+		}
+	} else {
+		dest, err := os.Readlink(isoLink)
+		if err != nil || dest != filepath.Join(fakeRealGemini, "antigravity-cli") {
+			t.Fatalf("expected symlink to fake antigravity-cli, got dest=%q err=%v", dest, err)
+		}
 	}
 	mcpJSON, err := os.ReadFile(filepath.Join(stateDir, "agy-gemini", "config", "mcp_config.json"))
 	if err != nil || strings.TrimSpace(string(mcpJSON)) != `{"mcpServers":{}}` {
@@ -1080,17 +1078,7 @@ func runFakeCodexExec(args []string) {
 
 func makeFakeCodexBinary(t *testing.T) string {
 	t.Helper()
-	binDir := t.TempDir()
-	scriptPath := filepath.Join(binDir, "fake-codex")
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-	script := fmt.Sprintf("#!/usr/bin/env sh\nexport GO_WANT_FAKE_CODEX=1\nexec %q -test.run=^TestFakeCodexHelperProcess$ -- \"$@\"\n", testExe)
-	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake-codex script: %v", err)
-	}
-	return scriptPath
+	return buildPortableTestHelper(t, "fake-codex", "GO_WANT_FAKE_CODEX", "TestFakeCodexHelperProcess")
 }
 
 func TestCodexAdapterExecResumeStreamingAutonomyAndCancel(t *testing.T) {
@@ -1526,18 +1514,26 @@ func TestCodexAdapterExternalMCPsExecAndResumeStdioHTTPAndApproval(t *testing.T)
 	assertHasConfigFlag(dump2.Args, `mcp_servers.docs_http.default_tools_approval_mode="approve"`, false)
 }
 
+func TestFakeAgyKeychainHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_FAKE_AGY_KEYCHAIN") != "1" {
+		return
+	}
+	args := extractHelperArgs()
+	switch strings.Join(args, " ") {
+	case "--version":
+		fmt.Println("fake")
+		os.Exit(0)
+	case "usage --json":
+		fmt.Println(`{"status":"SUCCESS","command":{"data":{"groups":[{"name":"test"}]}}}`)
+		os.Exit(0)
+	default:
+		os.Exit(1)
+	}
+}
+
 func TestAgyDoctorKeychain(t *testing.T) {
 	dir := t.TempDir()
-	bin := filepath.Join(dir, "agy")
-	if err := os.WriteFile(bin, []byte(`#!/bin/sh
-case "$*" in
- --version) echo fake ;;
- "usage --json") echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"test"}]}}}' ;;
- *) exit 1 ;;
-esac
-`), 0700); err != nil {
-		t.Fatal(err)
-	}
+	bin := buildPortableTestHelper(t, "agy", "GO_WANT_FAKE_AGY_KEYCHAIN", "TestFakeAgyKeychainHelperProcess")
 	a := NewAgyAdapter(AgyConfig{BinaryPath: bin, RealGeminiDir: dir})
 	h, err := a.Doctor(context.Background())
 	if err != nil || !h.Authenticated || h.Details["oauth_token"] != "cli_keychain" {
@@ -1591,35 +1587,54 @@ func TestCodexLastUsageOnFailure(t *testing.T) {
 	}
 }
 
+func TestFakeCodexQuotaFailHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_FAKE_CODEX_QUOTA_FAIL") != "1" {
+		return
+	}
+	sc := bufio.NewScanner(os.Stdin)
+	switch os.Getenv("FAKE_CODEX_QUOTA_MODE") {
+	case "exit1":
+		os.Exit(1)
+	case "init_error":
+		sc.Scan()
+		fmt.Println(`{"id":1,"error":{"code":1}}`)
+		os.Exit(0)
+	case "bad_rate_limits":
+		sc.Scan()
+		fmt.Println(`{"id":1,"result":{}}`)
+		sc.Scan()
+		sc.Scan()
+		fmt.Println(`{"id":2,"result":{"rateLimits":"bad"}}`)
+		os.Exit(0)
+	case "hang":
+		sc.Scan()
+		sc.Scan()
+		time.Sleep(10 * time.Second)
+		os.Exit(0)
+	default:
+		os.Exit(1)
+	}
+}
+
 func TestCodexQuotaFailures(t *testing.T) {
 	t.Setenv("CODEX_API_KEY", "")
 	t.Setenv("OPENAI_API_KEY", "")
 	dir := t.TempDir()
-	bin := filepath.Join(dir, "codex")
-	writeCLI := func(body string) {
-		t.Helper()
-		if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	writeCLI("exit 1")
+	bin := buildPortableTestHelper(t, "codex", "GO_WANT_FAKE_CODEX_QUOTA_FAIL", "TestFakeCodexQuotaFailHelperProcess")
 	c := NewCodexAdapter(CodexConfig{BinaryPath: bin, RealCodexDir: dir})
 	ctx := context.Background()
+	t.Setenv("FAKE_CODEX_QUOTA_MODE", "exit1")
 	if _, err := c.QueryQuota(ctx); !errors.Is(err, ErrBackendUnavailable) {
 		t.Fatalf("missing auth: %v", err)
 	}
 	t.Setenv("CODEX_API_KEY", "fake")
-	for _, script := range []string{
-		"exit 1",
-		`read init; echo '{"id":1,"error":{"code":1}}'`,
-		`read init; echo '{"id":1,"result":{}}'; read ready; read request; echo '{"id":2,"result":{"rateLimits":"bad"}}'`,
-	} {
-		writeCLI(script)
+	for _, mode := range []string{"exit1", "init_error", "bad_rate_limits"} {
+		t.Setenv("FAKE_CODEX_QUOTA_MODE", mode)
 		if _, err := c.QueryQuota(ctx); err == nil || errors.Is(err, ErrBackendUnavailable) {
-			t.Fatalf("expected app-server failure, got %v", err)
+			t.Fatalf("mode %s: expected app-server failure, got %v", mode, err)
 		}
 	}
-	writeCLI("read init; read next") // Wait for a second line without replying.
+	t.Setenv("FAKE_CODEX_QUOTA_MODE", "hang")
 	deadline, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
 	if _, err := c.QueryQuota(deadline); !errors.Is(err, context.DeadlineExceeded) {

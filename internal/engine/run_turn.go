@@ -106,7 +106,7 @@ func (rt *runRuntime) executeAgentTurn(runCtx context.Context, ag *agentRuntime,
 	defer func() {
 		cancel()
 		rt.mu.Lock()
-		if !delivered && rt.canDispatchLocked(ag.id) {
+		if !delivered && (ag.draining || rt.canDispatchLocked(ag.id)) {
 			if reserve && rt.wrapupTurnsUsed > 0 {
 				rt.wrapupTurnsUsed--
 			}
@@ -119,6 +119,10 @@ func (rt *runRuntime) executeAgentTurn(runCtx context.Context, ag *agentRuntime,
 			rt.inboxes[ag.id] = box
 		}
 		rt.activeTurns--
+		ag.turnCancel()
+		defer close(ag.turnDone)
+		ag.turnCancel = nil
+		ag.turnDone = nil
 		ag.inTurn = false
 		ag.pendingPermReqID = ""
 		ag.currentSlot = nil
@@ -134,10 +138,11 @@ func (rt *runRuntime) executeAgentTurn(runCtx context.Context, ag *agentRuntime,
 			ag.status = store.AgentStatusIdle
 		}
 		ag.lastIdleAt = time.Now()
+		rt.signalProcessesLocked()
 		rt.mu.Unlock()
 
 		slot.release()
-		rt.hibernateExcessIdleSessions("", 0)
+
 		rt.syncAgentToStore(ag)
 		rt.wake()
 	}()
@@ -262,6 +267,7 @@ func (rt *runRuntime) executeAgentTurn(runCtx context.Context, ag *agentRuntime,
 	// If session_scope == per_cycle, discard session after turn completes so next cycle gets a clean context!
 	if ag.resolved.SessionScope == config.SessionScopePerCycle && ag.session != nil {
 		closePerCycleSess = ag.session
+		rt.closingProcs++
 		ag.session = nil
 		ag.providerSessionID = ""
 		ag.turnsInScope = 0
@@ -269,7 +275,7 @@ func (rt *runRuntime) executeAgentTurn(runCtx context.Context, ag *agentRuntime,
 	rt.mu.Unlock()
 
 	if closePerCycleSess != nil {
-		_ = closePerCycleSess.Close()
+		_ = rt.closeDetached(closePerCycleSess)
 		_, _ = rt.engine.store.AppendRunEvent(rt.runID, "session_reset", ag.id, map[string]string{"reason": "per_cycle"})
 	}
 
@@ -330,7 +336,9 @@ func (rt *runRuntime) executeAgentTurn(runCtx context.Context, ag *agentRuntime,
 	// §6.2 on_turn_end: if a non-entry worker finished a turn triggered by peer(s) X
 	// WITHOUT calling team_send, team_complete_run, or team_ask_user, notify each sender X
 	// with updated artifacts + concise tail of final response so parallel branches NEVER lose replies!
-	rt.handleOnTurnEnd(ag, batch, obs, res.Text)
+	if !rt.retireAfterTurn(ag, obs, res.Text) {
+		rt.handleOnTurnEnd(ag, batch, obs, res.Text)
+	}
 }
 
 func (rt *runRuntime) composeBatchPrompt(ag *agentRuntime, batch []queuedMessage, hydratedBrief string) string {
@@ -374,11 +382,14 @@ func (rt *runRuntime) composeBatchPrompt(ag *agentRuntime, batch []queuedMessage
 		ag.effectiveCwd,
 		access,
 		len(artifacts),
-		wrapping,
+		wrapping, ag.meta.CanSpawn,
 	)
 
 	var sb strings.Builder
 	sb.WriteString(header)
+	if ag.meta.Scope == store.MemberScopeTemporary {
+		fmt.Fprintf(&sb, "\n[Temporary helper. Report to %s via team_send to finish. Turn limit %d.]", ag.meta.ParentRole, ag.meta.TTLTurns)
+	}
 	sb.WriteString("\n\n")
 
 	if hydratedBrief != "" {

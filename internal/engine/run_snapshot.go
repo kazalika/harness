@@ -13,6 +13,10 @@ func (ag *agentRuntime) addUsage(res adapter.TurnResult) {
 
 func (rt *runRuntime) snapshotAgentLocked(ag *agentRuntime) store.AgentStateSnapshot {
 	snap := store.AgentStateSnapshot{
+		Origin:              ag.meta.Origin,
+		Scope:               ag.meta.Scope,
+		ParentRole:          ag.meta.ParentRole,
+		TTLTurns:            ag.meta.TTLTurns,
 		AgentUsage:          ag.usage,
 		AgentID:             ag.id,
 		PersonaID:           ag.member.Persona,
@@ -55,7 +59,7 @@ func mergeAgentSnapshots(r *store.RunRecord, agentSnaps map[string]store.AgentSt
 	for id, snap := range agentSnaps {
 		// Close may have released a turn that already saved newer usage.
 		existing := r.Agents[id]
-		if existing.UpdatedAt.After(snap.UpdatedAt) {
+		if existing.RetiredAt != nil || existing.UpdatedAt.After(snap.UpdatedAt) {
 			continue
 		}
 		if existing.TotalTokens > snap.TotalTokens || existing.TurnsCompleted > snap.TurnsCompleted {

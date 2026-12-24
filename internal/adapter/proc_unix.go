@@ -16,6 +16,10 @@ func configureProcessGroup(cmd *exec.Cmd) {
 	}
 }
 
+func registerStartedProcess(_ *exec.Cmd) {}
+
+func releaseStartedProcess(_ *exec.Cmd) {}
+
 func configureCommandContextGroup(cmd *exec.Cmd) {
 	configureProcessGroup(cmd)
 	cmd.Cancel = func() error {

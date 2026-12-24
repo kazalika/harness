@@ -391,7 +391,7 @@ func (e *Engine) ResumeRun(ctx context.Context, runID string, profileSetOverride
 
 	// If no messages were left pending before pause/crash, wake entry to continue coordination.
 	if countMessages(undelivered) == 0 {
-		_ = rt.enqueueMessage("system", team.Entry, "high", "Run resumed. Review board artifacts and continue executing the goal.", nil, true)
+		_ = rt.enqueueMessage("system", rt.entryID, "high", "Run resumed. Review board artifacts and continue executing the goal.", nil, true)
 	}
 
 	rt.startLoop()

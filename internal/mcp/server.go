@@ -289,6 +289,27 @@ func buildToolsList(agent AgentContext) []toolDefinition {
 			Annotations: rwInternal,
 		})
 
+		if agent.CanSpawn {
+			str := map[string]any{"type": "string"}
+			list := map[string]any{"type": "array", "items": str}
+			tools = append(tools, toolDefinition{
+				Name: "team_spawn_member", Description: "Create a helper within this run's budgets. Temporary helpers require initial_task and retire after reporting to you or reaching ttl_turns (default 4).",
+				InputSchema: map[string]any{"type": "object", "additionalProperties": false, "required": []string{"role_id", "persona"},
+					"properties": map[string]any{
+						"role_id": str, "persona": str, "tier": str, "model": str, "effort": str, "initial_task": str,
+						"scope":            map[string]any{"type": "string", "enum": []string{"temporary", "permanent"}},
+						"ttl_turns":        map[string]any{"type": "integer", "minimum": 1, "maximum": 20},
+						"workspace_mode":   map[string]any{"type": "string", "enum": []string{"shared", "worktree"}},
+						"workspace_access": map[string]any{"type": "string", "enum": []string{"readonly", "readwrite"}},
+						"skills":           list, "peers": list,
+					}}, Annotations: rwInternal,
+			}, toolDefinition{
+				Name: "team_retire_member", Description: "Retire a helper you spawned. A run completer may retire any non-entry teammate.",
+				InputSchema: map[string]any{"type": "object", "additionalProperties": false, "required": []string{"role_id"},
+					"properties": map[string]any{"role_id": str, "reason": str}}, Annotations: rwInternal,
+			})
+		}
+
 		// CRITICAL: team_complete_run is exposed ONLY to members with can_complete == true!
 		if agent.CanComplete {
 			tools = append(tools, toolDefinition{
@@ -377,6 +398,41 @@ func (s *Server) handleToolCall(ctx context.Context, w http.ResponseWriter, reqI
 		}, "", "  ")
 		writeToolText(w, reqID, string(out), false)
 
+	case "team_spawn_member", "team_retire_member":
+		if !agent.IsTeamRun || !agent.CanSpawn {
+			writeToolText(w, reqID, "permission denied: can_spawn required", true)
+			return
+		}
+		dec := json.NewDecoder(bytes.NewReader(callParams.Arguments))
+		dec.DisallowUnknownFields()
+		var err error
+		if callParams.Name == "team_spawn_member" {
+			var args SpawnMemberArgs
+			if err = dec.Decode(&args); err == nil {
+				if args.RoleID == "" || args.Persona == "" {
+					err = fmt.Errorf("role_id and persona required")
+				} else {
+					err = coord.SpawnTeamMember(ctx, agent, args)
+				}
+			}
+		} else {
+			var args struct {
+				RoleID string `json:"role_id"`
+				Reason string `json:"reason"`
+			}
+			if err = dec.Decode(&args); err == nil {
+				if args.RoleID == "" {
+					err = fmt.Errorf("role_id required")
+				} else {
+					err = coord.RetireTeamMember(ctx, agent, args.RoleID, args.Reason)
+				}
+			}
+		}
+		if err != nil {
+			writeToolText(w, reqID, fmt.Sprintf("%s rejected: %v", callParams.Name, err), true)
+			return
+		}
+		writeToolText(w, reqID, "ok", false)
 	case "team_send":
 		if !agent.IsTeamRun {
 			writeToolText(w, reqID, "permission denied: team_send is only available inside a Team Run", true)

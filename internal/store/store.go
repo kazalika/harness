@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,6 +22,7 @@ var safeRecordIDRegex = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 // Store manages all local machine runtime state under $HARNESS_HOME/state/.
 type Store struct {
+	rotateBytes     atomic.Int64
 	stats           statsIndex
 	stateDir        string
 	observeMetadata func(MetadataChange)
@@ -401,6 +403,7 @@ func (s *Store) runJournal(runID string) *eventJournal {
 	j, ok := s.runJournals[runID]
 	if !ok {
 		j = newEventJournal(filepath.Join(s.RunDir(runID), "events.jsonl"), "run", runID, s.publishGlobal)
+		j.rotateBytes = &s.rotateBytes
 		s.runJournals[runID] = j
 	}
 	return j
@@ -647,6 +650,9 @@ func (s *Store) RunSnapshot(runID string) (*RunRecord, []Event, error) {
 	j := s.runJournal(runID)
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if err := j.loadLocked(false); err != nil {
+		return nil, nil, err
+	}
 	events, err := j.readAfterLocked(0)
 	return rec, events, err
 }
@@ -721,7 +727,33 @@ func copyRun(r RunRecord, copyStrings func([]string) []string) RunRecord {
 		}
 		r.MemberOverrides = overrides
 	}
+	if r.Topology != nil {
+		top := *r.Topology
+		top.Members = slices.Clone(top.Members)
+		for i := range top.Members {
+			m := &top.Members[i]
+			m.Skills = copyStrings(m.Skills)
+			m.AllowedSpawnPersonas = copyStrings(m.AllowedSpawnPersonas)
+			m.LastPeers = copyStrings(m.LastPeers)
+			if m.RetiredAt != nil {
+				t := *m.RetiredAt
+				m.RetiredAt = &t
+			}
+		}
+		top.Adjacency = maps.Clone(top.Adjacency)
+		for id, peers := range top.Adjacency {
+			top.Adjacency[id] = slices.Clone(peers)
+		}
+		r.Topology = &top
+	}
 	r.Agents = maps.Clone(r.Agents)
+	for id, snap := range r.Agents {
+		if snap.RetiredAt != nil {
+			t := *snap.RetiredAt
+			snap.RetiredAt = &t
+			r.Agents[id] = snap
+		}
+	}
 	if r.Agents == nil {
 		r.Agents = make(map[string]AgentStateSnapshot)
 	}
@@ -738,6 +770,10 @@ func writeJSONAtomic(targetPath string, v any, perm os.FileMode) error {
 }
 
 func writeBytesAtomic(targetPath string, data []byte, perm os.FileMode) error {
+	return writeFileAtomic(targetPath, perm, func(f *os.File) error { _, err := f.Write(data); return err })
+}
+
+func writeFileAtomic(targetPath string, perm os.FileMode, write func(*os.File) error) error {
 	dir := filepath.Dir(targetPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", dir, err)
@@ -754,7 +790,7 @@ func writeBytesAtomic(targetPath string, data []byte, perm os.FileMode) error {
 		}
 	}()
 
-	if _, err := tmp.Write(data); err != nil {
+	if err := write(tmp); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("write temp file %s: %w", tmpName, err)
 	}
@@ -769,7 +805,7 @@ func writeBytesAtomic(targetPath string, data []byte, perm os.FileMode) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp file %s: %w", tmpName, err)
 	}
-	if err := os.Rename(tmpName, targetPath); err != nil {
+	if err := renameAtomic(tmpName, targetPath); err != nil {
 		return fmt.Errorf("rename %s -> %s: %w", tmpName, targetPath, err)
 	}
 	cleanup = false

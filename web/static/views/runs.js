@@ -37,6 +37,17 @@ function transfer(from, to, text, ev, urgent) {
 // parse HTML for new or updated cards (including late permission responses).
 const rendered = new WeakMap();
 function paintCards(feed, cards) {
+  if (cards.length && feed.classList.contains('pending-run')) {
+    cards.unshift({seq:0,html:`<div class="pending-title">Открытые запросы · ${cards.length}</div>`});
+  }
+  if (feed.id === 'run-feed-stream') {
+    if (state.runHasMore || feed.dataset.earlier === 'true') {
+      cards.unshift({seq:-1,html:'<button class="btn btn-sm history-page" data-action="load-earlier-run-events">↑ Загрузить ранние события</button>'});
+    }
+    if (feed.dataset.newer === 'true') {
+      cards.push({seq:Infinity,html:'<button class="btn btn-sm history-page" data-action="load-newer-run-events">Загрузить следующие события ↓</button>'});
+    }
+  }
   let node = feed.firstElementChild;
   for (const {seq,html} of cards) {
     while (node && rendered.get(node).seq < seq) {
@@ -61,6 +72,15 @@ function paintCards(feed, cards) {
     node.remove();
     node = next;
   }
+}
+
+// A resolution can be outside both the mounted window and loaded pages.
+function permissionCard(run,id,pm) {
+  if (!pm.resolved && pm.seq <= state.runPendingSeq &&
+      !state.runPendingPermissions.some(p=>p.request_id === pm.requestId)) {
+    return '<div class="perm-card perm-card-resolved">Запрос закрыт</div>';
+  }
+  return renderPermissionCard('run',run.id,id,pm);
 }
 
 function renderRunFeed(feed, run, events, filterAgent) {
@@ -122,6 +142,16 @@ function renderRunFeed(feed, run, events, filterAgent) {
   for (const ev of events) {
     const p = parsePayload(ev);
     switch (ev.type) {
+      case 'member_added':
+      case 'member_removed': {
+        const joined = ev.type === 'member_added';
+        const source = p.parent_role ? 'от @'+p.parent_role : p.origin === 'user' ? 'пользователем' : '';
+        const detail = joined ? source : p.reason === 'removed_by_user' ? 'по решению пользователя' : p.reason;
+        add(ev,`<div class="feed-event member-event">
+          <strong>@${escapeHTML(p.agent_id || ev.agent_id)}</strong>
+          ${joined ? 'добавлен' : 'завершил работу'} ${escapeHTML(detail || '')} ${time(ev)}</div>`);
+        break;
+      }
       case 'run_continued': {
         const tgt = p.target_agent_id ? ` → @${escapeHTML(p.target_agent_id)}` : '';
         add(ev,`
@@ -159,26 +189,29 @@ function renderRunFeed(feed, run, events, filterAgent) {
       case 'permission_requested': {
         const reqId = p.request_id;
         const pm = {
-          requestId: reqId,
+          seq: ev.seq, requestId: reqId,
           toolName: p.tool_name || 'tool',
           title: p.title || '',
           args: p.args,
           resolved: resolvedPerms.has(reqId),
           allowed: resolvedPerms.get(reqId),
         };
-        add(ev,renderPermissionCard('run', run.id, ev.agent_id, pm));
+        add(ev,permissionCard(run,ev.agent_id,pm));
         break;
       }
       case 'agent_asked_user': {
-        const answered = (answeredAgentsAfterSeq.get(ev.agent_id) || 0) > ev.seq || Boolean(p.unattended);
+        const hasAnswer = (answeredAgentsAfterSeq.get(ev.agent_id) || 0) > ev.seq;
+        const closed = hasAnswer || Boolean(p.unattended) ||
+          (ev.seq <= state.runPendingSeq && !state.runPendingQuestions.some(q=>q.seq === ev.seq));
+        const label = hasAnswer ? 'Ответ получен' : p.unattended ? 'Автономный режим' : closed ? 'Вопрос закрыт' : 'Вопрос к вам';
         add(ev,`
           <div class="feed-event feed-event-question">
             <div class="feed-route">
-              <strong>${icon('question')} @${escapeHTML(ev.agent_id)} · ${answered ? 'Ответ получен' : 'Вопрос к вам'}</strong>
+              <strong>${icon('question')} @${escapeHTML(ev.agent_id)} · ${label}</strong>
               ${time(ev)}
             </div>
             <div class="md-body">${renderMarkdown(p.question || '')}</div>
-            ${!answered && !isTerminalRunStatus(run.status) ? `
+            ${!closed && !isTerminalRunStatus(run.status) ? `
               <div class="ask-reply">
                 <input type="text" class="ask-reply-input" data-seq="${Number(ev.seq)}" data-agent="${escapeHTML(ev.agent_id)}" placeholder="Ваш ответ для @${escapeHTML(ev.agent_id)}…">
                 <button type="button" class="btn btn-sm" data-action="reply-ask-user" data-agent="${escapeHTML(ev.agent_id)}">Ответить</button>
@@ -246,7 +279,7 @@ function renderRunFeed(feed, run, events, filterAgent) {
     }
   }
 
-  if (!cards.length) cards.push({seq:0,html:'<div class="empty-state">Ожидание активности команды…</div>'});
+  if (!cards.length && !feed.classList.contains('pending-run')) cards.push({seq:0,html:'<div class="empty-state">Ожидание активности команды…</div>'});
   paintCards(feed,cards);
 }
 
@@ -326,7 +359,7 @@ function renderAgentInternalLog(feed, run, events, agentId, resolvedPerms) {
       case 'permission_requested': {
         const t = ensureTurn();
         t.perms.push({
-          requestId: p.request_id,
+          seq: ev.seq, requestId: p.request_id,
           toolName: p.tool_name || 'tool',
           title: p.title || '',
           args: p.args,
@@ -379,7 +412,7 @@ function renderAgentInternalLog(feed, run, events, agentId, resolvedPerms) {
           ${icon(d.error ? 'close' : d.completed ? 'check' : 'code')}
         </div>
         ${actions(d)}
-        ${d.perms.map((pm) => renderPermissionCard('run', run.id, agentId, pm)).join('')}
+        ${d.perms.map((pm) => permissionCard(run,agentId,pm)).join('')}
         ${d.text ? `<div class="md-body">${renderMarkdown(d.text)}</div>` : ''}
         ${d.error ? `<div class="validation-box validation-err">${escapeHTML(d.error)}</div>` : ''}
       </div>

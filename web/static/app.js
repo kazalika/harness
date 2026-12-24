@@ -5,7 +5,7 @@ import {syncUpgrade, refreshUpgrade, previousView, notifyCLIActivity} from './up
 import {contextField} from './views/context.js';
 import {roleMetrics} from './views/metrics.js';
 import {saveDrafts, restoreDrafts, draftTarget} from './views/drafts.js';
-import {attachFeed, isFollowing, keepFollowing} from './views/stream.js';
+import {restoreHistoryPosition, attachFeed, isFollowing, keepFollowing} from './views/stream.js';
 import {picker, replaceOptions} from './views/picker.js';
 import {sessions, indicator, bindCommands} from './views/navigation.js';
 import {escapeHTML} from './markdown.js';
@@ -86,7 +86,7 @@ async function init() {
   bindActions({
     ...navigation,
     closeSessionStreams, renderSidebar, refreshQuota, setMode, expandGoal,
-    previewLaunch, openPromoteModal, openArtifact, loadCatalog,
+    previewLaunch, openPromoteModal, openArtifact, loadCatalog, moveRunWindow,
     isConnected: () => connected,
     saveQuotaInterval(value) {
       setQuotaInterval(value);
@@ -331,6 +331,7 @@ function connectGlobalSSE() {
     const importantTypes = new Set([
       'session_info', 'assistant_message', 'turn_failed', 'chat_promoted_to_team',
       'chat_spawned_run', 'curator_run_update', 'system_notice',
+      'member_added', 'member_removed', 'topology_updated',
       'run_started', 'member_updated', 'turn_started', 'turn_completed', 'run_continued', 'run_waiting_user', 'run_wrapping_up', 'run_paused', 'run_resumed',
       'run_completed', 'run_failed', 'run_stopped', 'agent_asked_user',
       'autonomy_updated', 'meta_entity_upserted', 'meta_entity_deleted',
@@ -551,7 +552,9 @@ function renderStageContent() {
       // Keep local edits and scroll positions while SSE updates the run snapshot.
       if (sameRun && config?.querySelector('[data-role]')?.dataset.role === state.runAgentFilter) {
         const nextConfig = stage.querySelector('#configure');
-        if (nextConfig) {
+        if (nextConfig?.querySelector('[data-role]') &&
+            config.querySelector('[data-action="remove-run-member"]').disabled ===
+            nextConfig.querySelector('[data-action="remove-run-member"]').disabled) {
           config.querySelector('.role-metrics')?.replaceWith(nextConfig.querySelector('.role-metrics'));
           nextConfig.replaceWith(config);
         }
@@ -560,7 +563,8 @@ function renderStageContent() {
       if (viewer && sameRun && previousArtifact === state.selectedArtifactName) {
         stage.querySelector('.artifact-viewer-body')?.scrollTo(0,viewer);
       }
-      if (sameRun && openPicker && !openPicker.isConnected && openPicker.firstElementChild.id) {
+      if (sameRun && openPicker && !openPicker.isConnected && openPicker.firstElementChild.id &&
+          openPicker.firstElementChild.id !== 'run-msg-target') {
         const next = document.getElementById(openPicker.firstElementChild.id);
         next?.closest('.picker')?.replaceWith(openPicker);
       }
@@ -783,11 +787,18 @@ async function selectRun(runId) {
   state.runAgentFilter = 'all';
   state.runMsgTarget = draftTarget(runId) || '';
   try {
-    const detail = await api(`/api/runs/${encodeURIComponent(runId)}`, {signal:session.signal});
+    const detail = await api(`/api/runs/${encodeURIComponent(runId)}?tail_limit=500`, {signal:session.signal});
     if (generation !== session || state.tab !== 'runs' || state.activeRunId !== runId) return;
     state.activeRun = detail;
     state.runArtifacts = detail.artifacts || [];
     state.runEvents = detail.events || [];
+    state.runOldestSeq = detail.oldest_seq || state.runEvents[0]?.seq || 0;
+    state.runHasMore = !!detail.has_more;
+    state.runLoadingMore = false;
+    state.runWindowStart = null;
+    state.runPendingSeq = 'pending_questions' in detail ? detail.last_seq : 0;
+    state.runPendingQuestions = detail.pending_questions || [];
+    state.runPendingPermissions = detail.pending_permissions || [];
 
     state.selectedArtifact = null;
     state.artifactRawMode = false;
@@ -802,7 +813,7 @@ async function selectRun(runId) {
     if (generation !== session || state.activeRun !== detail || state.tab !== 'runs' || state.activeRunId !== runId || state.creatingRun) return;
     renderAll();
     connectRunSSE(runId, detail.last_seq ?? state.runEvents.at(-1)?.seq ?? 0, session.signal, {
-      updateRoomStatus, updateRoomMetrics, paintRunFeed, loadArtifactContent,
+      renderMainStage, updateRoomStatus, updateRoomMetrics, paintRunFeed, loadArtifactContent,
     });
     connected = true;
     return true;
@@ -811,10 +822,82 @@ async function selectRun(runId) {
   }
 }
 
+// Internal tool progress and token deltas belong only to the role log.
+// Count neither against the shared feed's window, even on long SSE bursts.
+const roomEvents = new WeakMap();
+const internalTypes = new Set(['thought_delta','text_delta','tool_call','tool_call_update','usage_update']);
+function feedEvents(filter) {
+  const events = state.runEvents;
+  let indexes = roomEvents.get(events);
+  if (!indexes) {
+    indexes = new Map();
+    roomEvents.set(events,indexes);
+  }
+  let index = indexes.get(filter);
+  if (!index) {
+    index = {cursor:0, visible:[]};
+    indexes.set(filter,index);
+  }
+  while (index.cursor < events.length) {
+    const event = events[index.cursor++];
+    if (filter === 'all') {
+      if (!internalTypes.has(event.type)) index.visible.push(event);
+    } else if (event.agent_id === filter || event.type === 'run_continued' ||
+        event.type === 'permission_resolved' ||
+        (['message_queued','user_message'].includes(event.type) &&
+          [parsePayload(event).to,parsePayload(event).from].includes(filter))) {
+      index.visible.push(event);
+    }
+  }
+  return index.visible;
+}
+
+const liveSize = 600;
+const pageSize = 300;
+const historySize = liveSize + pageSize;
+
+const pendingObserved = new WeakSet();
+function syncPendingOverflow(tray) {
+  if (!tray) return;
+  const update = () => {
+    tray.classList.toggle('has-more-below', !tray.hidden && tray.scrollHeight - tray.clientHeight - tray.scrollTop > 4);
+  };
+  if (!pendingObserved.has(tray)) {
+    pendingObserved.add(tray);
+    tray.addEventListener('scroll', update, {passive: true});
+    if (typeof ResizeObserver === 'function') new ResizeObserver(update).observe(tray);
+  }
+  update();
+  requestAnimationFrame(update);
+}
+
 function paintRunFeed(feed) {
   if (!feed) return;
   const filter = feed.id === 'run-feed-stream' ? state.runAgentFilter : 'all';
-  renderRunFeed(feed,state.activeRun,state.runEvents,filter);
+  const main = feed.id === 'run-feed-stream';
+  const events = feedEvents(filter);
+  const history = main && state.runWindowStart != null;
+  const start = history ? state.runWindowStart : Math.max(0,events.length-liveSize);
+  const end = history ? start+historySize : events.length;
+  feed.dataset.newer = String(end < events.length);
+  feed.dataset.earlier = String(start > 0);
+  feed.dataset.start = start;
+  renderRunFeed(feed,state.activeRun,events.slice(start,end),filter);
+  if (main) {
+    const tray = feed.parentElement.querySelector('.pending-run');
+    const mounted = new Set([...feed.querySelectorAll('[data-req]')].map(el=>el.dataset.req));
+    const questions = new Set([...feed.querySelectorAll('.ask-reply-input')].map(el=>el.dataset.seq));
+    const pending = [
+      ...state.runPendingPermissions.filter(p=>!mounted.has(p.request_id))
+        .map(p=>({...p,type:'permission_requested',payload:p})),
+      ...state.runPendingQuestions.filter(p=>!questions.has(String(p.seq)))
+        .map(p=>({...p,type:'agent_asked_user',payload:p})),
+    ].sort((a,b)=>a.seq-b.seq);
+    tray.hidden = !pending.length;
+    renderRunFeed(tray,state.activeRun,pending,'all');
+    syncPendingOverflow(tray);
+    if (tray.querySelector('.ask-reply-input:not([data-draft])')) restoreDrafts(null,state.activeRun.id,tray);
+  }
   if (feed.querySelector('.ask-reply-input:not([data-draft])')) {
     restoreDrafts(state.activeChat?.id,state.activeRun.id,feed);
   }
@@ -882,3 +965,48 @@ function openArtifact(name) {
 }
 
 document.addEventListener('DOMContentLoaded', init);
+
+async function moveRunWindow(button, earlier) {
+  if (state.runLoadingMore) return;
+  const generation = session;
+  const feed = button.closest('#run-feed-stream');
+  const id = state.activeRunId;
+  state.runLoadingMore = true;
+  button.disabled = true;
+  try {
+    const page = earlier && !Number(feed.dataset.start)
+      ? await api(`/api/runs/${encodeURIComponent(id)}/events_page?before_seq=${Number(state.runOldestSeq)}&limit=${pageSize}`,
+          {signal:generation.signal})
+      : null;
+    if (generation !== session || !button.isConnected) return;
+    const height = feed.scrollHeight;
+    const top = feed.scrollTop;
+    const anchor = earlier ? feed.children[1] : button.previousElementSibling;
+    const y = anchor?.getBoundingClientRect().top;
+    let start = Number(feed.dataset.start);
+    if (page) {
+      const older = page.events || [];
+      const previousLength = feedEvents(state.runAgentFilter).length;
+      // Replace the array so the graph and feed rebuild their append-only indexes.
+      state.runEvents = older.concat(state.runEvents);
+      state.runHasMore = !!page.has_more;
+      state.runOldestSeq = page.oldest_seq;
+      start += feedEvents(state.runAgentFilter).length - previousLength;
+    }
+    const total = feedEvents(state.runAgentFilter).length;
+    const next = earlier ? Math.max(0,start-pageSize) : start+pageSize;
+    state.runWindowStart = next+liveSize >= total ? null : next;
+    paintRunFeed(feed);
+    // A clipped suffix changes total height too. In that case use the
+    // retained boundary card to measure only the inserted/removed prefix.
+    const clipped = feed.dataset.newer === 'true';
+    const shift = anchor?.isConnected && (clipped || !earlier)
+      ? anchor.getBoundingClientRect().top-y : feed.scrollHeight-height;
+    restoreHistoryPosition(feed,top+shift);
+  } catch (err) {
+    if (generation === session) toast(err.message);
+  } finally {
+    if (generation === session) state.runLoadingMore = false;
+    button.disabled = false;
+  }
+}

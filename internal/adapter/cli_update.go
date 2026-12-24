@@ -201,6 +201,7 @@ func runCLIUpdateCommand(
 		_ = pw.Close()
 		return fmt.Errorf("start %s update: %w", backend, err)
 	}
+	registerStartedProcess(cmd)
 	_ = pw.Close()
 
 	var lastNonEmpty string
@@ -228,6 +229,7 @@ func runCLIUpdateCommand(
 	_ = pr.Close()
 
 	waitErr := cmd.Wait()
+	releaseStartedProcess(cmd)
 	if waitErr != nil {
 		if runCtx.Err() != nil {
 			return fmt.Errorf("%s update cancelled or timed out: %w", backend, runCtx.Err())

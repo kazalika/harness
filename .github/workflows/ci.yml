@@ -31,8 +31,36 @@ jobs:
           name: release
           path: dist/
 
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run Windows Go test suite
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+          HARNESS_AGENT_TOKEN: ""
+          HARNESS_MCP_URL: ""
+          HARNESS_HOME: ""
+        run: go test -count=1 ./...
+      - name: Build Windows binary
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          go build -trimpath -buildvcs=false '-ldflags=-s -w' -o dist/harness-windows-amd64.exe ./cmd/harness
+      - name: Verify install.ps1 offline
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tests/install_windows.ps1
+
   release:
-    needs: build
+    needs: [build, windows]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

@@ -26,7 +26,16 @@ func (rt *runRuntime) enqueueMessage(from, to, priority, summary string, refs []
 	rt.queueMu.Lock()
 	defer rt.queueMu.Unlock()
 	rt.mu.Lock()
-	_, exists := rt.agents[to]
+	target, exists := rt.agents[to]
+	if exists && target.draining {
+		exists = false
+	}
+	if !isAutoReturn && from != "user" && from != "system" {
+		sender := rt.agents[from]
+		if sender == nil || sender.draining || !rt.topology.canSend(from, to) {
+			exists = false
+		}
+	}
 	discard := rt.wrappingUp && to != rt.entryID
 	rt.mu.Unlock()
 	if !exists || discard {
@@ -39,6 +48,9 @@ func (rt *runRuntime) enqueueMessage(from, to, priority, summary string, refs []
 	}
 
 	rt.mu.Lock()
+	if sender := rt.agents[from]; sender != nil && sender.currentObs != nil && !isAutoReturn && sender.meta.ParentRole == to {
+		sender.currentObs.reported = true
+	}
 	if priority == "high" {
 		// Insert ahead of normal-priority messages while preserving FIFO among high-priority messages.
 		box := rt.inboxes[to]
@@ -70,7 +82,7 @@ func (rt *runRuntime) handleOnTurnEnd(ag *agentRuntime, batch []queuedMessage, o
 		return
 	}
 	rt.mu.Lock()
-	skip := obs.calledSend || obs.calledCompleteRun || obs.calledAskUser || rt.wrappingUp || rt.status != store.RunStatusRunning
+	skip := ag.draining || obs.calledSend || obs.calledCompleteRun || obs.calledAskUser || rt.wrappingUp || rt.status != store.RunStatusRunning
 	artifacts := append([]string(nil), obs.artifactsWritten...)
 	rt.mu.Unlock()
 	if skip {
@@ -219,18 +231,23 @@ func (rt *runRuntime) noteArtifactWritten(agentID, artifactName string) {
 }
 
 func (rt *runRuntime) recordDynamicWorktree(wtPath string) {
-	head := GitHeadCommit(wtPath)
 	rt.mu.Lock()
 	rt.watchedGitDirs[wtPath] = true
-	rt.knownGitHeads[wtPath] = head
 	rt.mu.Unlock()
+	rt.checkGitCommitProgress()
 }
 
 func (rt *runRuntime) checkGitCommitProgress() {
 	rt.mu.Lock()
+	if rt.gitHeadCheckedAt == nil {
+		rt.gitHeadCheckedAt = make(map[string]time.Time)
+	}
 	dirs := make([]string, 0, len(rt.watchedGitDirs))
 	for d, enabled := range rt.watchedGitDirs {
-		if enabled {
+		last, seen := rt.gitHeadCheckedAt[d]
+		if enabled && (!seen || !last.IsZero() && time.Since(last) >= 2*time.Second) {
+			// Zero marks an in-flight probe, including slow worktrees.
+			rt.gitHeadCheckedAt[d] = time.Time{}
 			dirs = append(dirs, d)
 		}
 	}
@@ -248,6 +265,7 @@ func (rt *runRuntime) checkGitCommitProgress() {
 
 	rt.mu.Lock()
 	for d, head := range newHeads {
+		rt.gitHeadCheckedAt[d] = time.Now()
 		prev := rt.knownGitHeads[d]
 		if head != "" && prev != "" && head != prev {
 			progressed = true

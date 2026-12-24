@@ -3,6 +3,7 @@ package store
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -321,53 +322,77 @@ func (s *Store) scanTurns(scope, id string) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.Open(filepath.Join(s.stateDir, scope+"s", id, "events.jsonl"))
-	if os.IsNotExist(err) {
-		s.stats.addSnapshot(scope, id, src)
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer f.Close()
 	found := false
-	r := bufio.NewReader(f)
-	for {
-		line, err := r.ReadBytes('\n')
-		// Avoid decoding large tool and text streams. Preserve later valid lines
-		// after a damaged record, without repairing the authoritative journal.
-		if bytes.Contains(line, []byte(`"turn_`)) || bytes.Contains(line, []byte(`"assistant_message"`)) || bytes.Contains(line, []byte(`"model_switched"`)) || bytes.Contains(line, []byte(`"member_updated"`)) {
-			var ev Event
-			if json.Unmarshal(line, &ev) == nil {
-				ev.Scope, ev.TargetID = scope, id
-				switch {
-				case terminalTurn(ev.Type):
-					if s.stats.add(ev, src.dims(ev.AgentID)) {
-						found = true
-					}
-				case ev.Type == "model_switched" && scope == "chat":
-					var change turnSource
-					if json.Unmarshal(ev.Payload, &change) == nil && change.Model != "" {
-						src.Backend, src.Model, src.Effort = change.Backend, change.Model, change.Effort
-					}
-				case ev.Type == "member_updated" && scope == "run":
-					var change AgentStateSnapshot
-					if json.Unmarshal(ev.Payload, &change) == nil && change.Model != "" && src.Agents != nil {
-						src.Agents[ev.AgentID] = change
+	scan := func(input io.Reader) error {
+		r := bufio.NewReader(input)
+		for {
+			line, err := r.ReadBytes('\n')
+			// Avoid decoding large tool and text streams. Preserve later valid lines
+			// after a damaged record, without repairing the authoritative journal.
+			if bytes.Contains(line, []byte(`"turn_`)) || bytes.Contains(line, []byte(`"assistant_message"`)) || bytes.Contains(line, []byte(`"model_switched"`)) || bytes.Contains(line, []byte(`"member_updated"`)) {
+				var ev Event
+				if json.Unmarshal(line, &ev) == nil {
+					ev.Scope, ev.TargetID = scope, id
+					switch {
+					case terminalTurn(ev.Type):
+						if s.stats.add(ev, src.dims(ev.AgentID)) {
+							found = true
+						}
+					case ev.Type == "model_switched" && scope == "chat":
+						var change turnSource
+						if json.Unmarshal(ev.Payload, &change) == nil && change.Model != "" {
+							src.Backend, src.Model, src.Effort = change.Backend, change.Model, change.Effort
+						}
+					case ev.Type == "member_updated" && scope == "run":
+						var change AgentStateSnapshot
+						if json.Unmarshal(ev.Payload, &change) == nil && change.Model != "" && src.Agents != nil {
+							src.Agents[ev.AgentID] = change
+						}
 					}
 				}
 			}
-		}
-		if err == io.EOF {
-			if !found {
-				s.stats.addSnapshot(scope, id, src)
+			if err == io.EOF {
+				return nil
 			}
-			return nil
+			if err != nil {
+				return err
+			}
 		}
+	}
+	if scope == "run" {
+		j := s.runJournal(id)
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		cp, err := j.loadCheckpoint()
 		if err != nil {
 			return err
 		}
+		for _, m := range cp.ArchivedSegments {
+			f, err := os.Open(j.archivePath(m.File))
+			if err != nil {
+				return err
+			}
+			z, err := gzip.NewReader(f)
+			if err == nil {
+				err = errors.Join(scan(z), z.Close())
+			}
+			if err = errors.Join(err, f.Close()); err != nil {
+				return err
+			}
+		}
 	}
+	f, err := os.Open(filepath.Join(s.stateDir, scope+"s", id, "events.jsonl"))
+	if err == nil {
+		if err = errors.Join(scan(f), f.Close()); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if !found {
+		s.stats.addSnapshot(scope, id, src)
+	}
+	return nil
 }
 
 // Reconcile once per process. A crash can leave a committed journal ahead

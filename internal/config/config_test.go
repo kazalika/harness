@@ -710,3 +710,28 @@ func TestGetEntityRawAndDeleteReferences(t *testing.T) {
 		}
 	}
 }
+
+func TestSpawnPolicyValidation(t *testing.T) {
+	ws := Workspace{Personas: map[string]*Persona{"p": {ID: "p"}}}
+	team := Team{ID: "team", Name: "team", Entry: "lead", Members: []TeamMember{{ID: "lead", Persona: "p", CanComplete: true, CanSpawn: true, AllowedSpawnPersonas: []string{"p"}}}}
+	if issues := ws.validateTeamLocked(team.ID, &team, ""); len(issues) != 0 {
+		t.Fatal(issues)
+	}
+	m := &team.Members[0]
+	m.CanSpawn = false
+	m.MaxSpawnedChildren = -1
+	m.AllowedSpawnPersonas = []string{"missing"}
+	m.AllowRecursiveSpawn = true
+	issues := ws.validateTeamLocked(team.ID, &team, "")
+	for _, field := range []string{"max_spawned_children", "allowed_spawn_personas", "allow_recursive_spawn"} {
+		found := false
+		for _, issue := range issues {
+			if strings.Contains(issue.Message, field) {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("missing %s in %v", field, issues)
+		}
+	}
+}

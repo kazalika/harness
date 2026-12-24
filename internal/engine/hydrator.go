@@ -52,6 +52,7 @@ type SystemEnvelopeInput struct {
 	WorkspaceAccess config.WorkspaceAccess
 	AllowedPeers    []string
 	CanComplete     bool
+	CanSpawn        bool
 	AllowWorktree   bool
 	HasHarnessMeta  bool
 	StagedSkills    []StagedSkill
@@ -108,6 +109,9 @@ func (h *ContextHydrator) BuildSystemEnvelope(in SystemEnvelopeInput) string {
 		sb.WriteString("- **CRITICAL**: NEVER invoke built-in CLI subagents (`invoke_subagent`, `swarm`, `run_workflow`, `Task`) or built-in `send_message`. All delegation MUST go through Harness MCP tools (`team_send`, `team_list_members`).\n")
 		sb.WriteString("- **Reactive Turn Handoff (No Polling)**: Teammates only execute AFTER your current turn finishes. After calling `team_send`, END YOUR TURN IMMEDIATELY (do NOT call `sleep` or poll `team_list_members` in a loop); Harness automatically resumes you in a new turn when a reply arrives.\n")
 		sb.WriteString("- Share specs, findings, and code reviews via `board_write_artifact` / `board_read_artifact`; keep `team_send` summaries concise (<= 4000 chars).\n")
+		if in.CanSpawn {
+			sb.WriteString("- You may delegate through `team_spawn_member` within this run's budgets and retire helpers with `team_retire_member`. End your turn after delegating.\n")
+		}
 		if in.CanComplete {
 			sb.WriteString("- You have `can_complete: true`: when the team goal is satisfied (or wrap-up is requested), call `team_complete_run` with a thorough final report.\n")
 		}
@@ -174,7 +178,7 @@ func (h *ContextHydrator) BuildHydratedBrief(reason string, artifacts []store.Ar
 }
 
 // FormatTurnHeader builds the compact 3-line anti-amnesia header prepended to every delivered team prompt (§5.2).
-func (h *ContextHydrator) FormatTurnHeader(roleID string, allowedPeers []string, turnsLeft int, cwd string, access config.WorkspaceAccess, artifactCount int, wrappingUp bool) string {
+func (h *ContextHydrator) FormatTurnHeader(roleID string, allowedPeers []string, turnsLeft int, cwd string, access config.WorkspaceAccess, artifactCount int, wrappingUp, canSpawn bool) string {
 	peers := "none"
 	if len(allowedPeers) > 0 {
 		peers = strings.Join(allowedPeers, ", ")
@@ -184,6 +188,9 @@ func (h *ContextHydrator) FormatTurnHeader(roleID string, allowedPeers []string,
 		budgetStr = fmt.Sprintf("%d turns", turnsLeft)
 	}
 	ruleLine := "[Rule: Delegate only via team_send; share deliverables via board_write_artifact; never spawn CLI subagents]"
+	if canSpawn {
+		ruleLine = "[Delegate via team_send or team_spawn_member. Share results via board_write_artifact. Never spawn CLI subagents.]"
+	}
 	if wrappingUp {
 		ruleLine = "[WRAP-UP RESERVE ACTIVE: Consolidate artifacts immediately and finish via team_complete_run]"
 	}

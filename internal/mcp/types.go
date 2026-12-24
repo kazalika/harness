@@ -16,6 +16,7 @@ type AgentContext struct {
 	ChatID         string
 	AgentID        string
 	IsTeamRun      bool
+	CanSpawn       bool
 	CanComplete    bool
 	AllowWorktree  bool
 	HasHarnessMeta bool
@@ -34,6 +35,8 @@ type MemberStatusView struct {
 // Coordinator is implemented by the orchestration engine to service MCP tool calls.
 type Coordinator interface {
 	CuratorCoordinator
+	SpawnTeamMember(ctx context.Context, agent AgentContext, args SpawnMemberArgs) error
+	RetireTeamMember(ctx context.Context, agent AgentContext, id, reason string) error
 	ListTeamMembers(ctx context.Context, agent AgentContext) (members []MemberStatusView, allowedPeers []string, artifacts []store.ArtifactMeta, err error)
 	SendTeamMessage(ctx context.Context, agent AgentContext, to, summary string, artifactRefs []string) error
 	WriteBoardArtifact(ctx context.Context, agent AgentContext, name, summary, content, mode string, expectedRevision *int) (store.ArtifactMeta, error)
@@ -43,6 +46,21 @@ type Coordinator interface {
 	CompleteTeamRun(ctx context.Context, agent AgentContext, status, summary string, recommendedArtifacts []string) error
 	UpsertMetaEntity(ctx context.Context, agent AgentContext, kind, id, content string) (filePath string, err error)
 	ValidateMetaConfigs(ctx context.Context, agent AgentContext) ([]config.ValidationIssue, error)
+}
+
+type SpawnMemberArgs struct {
+	RoleID          string   `json:"role_id"`
+	Persona         string   `json:"persona"`
+	Scope           string   `json:"scope"`
+	TTLTurns        int      `json:"ttl_turns"`
+	Tier            string   `json:"tier"`
+	Model           string   `json:"model"`
+	Effort          string   `json:"effort"`
+	WorkspaceMode   string   `json:"workspace_mode"`
+	WorkspaceAccess string   `json:"workspace_access"`
+	Skills          []string `json:"skills"`
+	Peers           []string `json:"peers"`
+	InitialTask     string   `json:"initial_task"`
 }
 
 // RunStartArgs only exposes options a chat may supply. The token determines the source chat.

@@ -4,9 +4,9 @@ import {picker} from './picker.js';
 import {sessionCode, indicator} from './navigation.js';
 import {escapeHTML, renderMarkdown} from '../markdown.js';
 import {state, formatDuration, normalizeAutonomyUI, isTerminalRunStatus} from '../api.js';
-import {graph} from '../graph.js';
+import {graph, graphTopology} from '../graph.js';
 import {icon} from '../icons.js';
-import {roleCard} from './role_builder.js';
+import {roleCard, field} from './role_builder.js';
 import {splitter} from './panels.js';
 
 export function isActivelyExecutingRunStatus(st) {
@@ -142,17 +142,21 @@ export function renderTeamRoomView() {
   const teamDef = state.catalog.teams.find((t) => t.id === r.team_id);
 
   const agentsMap = r.agents || {};
-  const memberIds = [...new Set([
-    ...(teamDef?.members || []).map(m => m.id),
-    ...Object.keys(agentsMap)
-  ])];
+  const {ids, retired, members, entry} = graphTopology(teamDef,r);
+  const memberIds = ids.filter(id => !retired.has(id));
+  if (!memberIds.includes(state.runMsgTarget) && state.runMsgTarget) state.runMsgTarget = entry;
+  if (state.runAgentFilter !== 'all' && (!ids.includes(state.runAgentFilter) ||
+      (state.hideRetiredRoles && retired.has(state.runAgentFilter)))) {
+    state.runWindowStart = null;
+    state.runAgentFilter = 'all';
+    state.configure = false;
+  }
 
   const isActivelyRunning = isActivelyExecutingRunStatus(r.status);
 
-  const selectedAgentSnap = agentsMap[state.runAgentFilter] ||
-    teamDef?.members?.find(member => member.id === state.runAgentFilter);
-
   const id = state.runAgentFilter;
+  const selectedAgentSnap = id !== 'all' && {...members.get(id), ...agentsMap[id]};
+  const terminal = isTerminalRunStatus(r.status);
   const mode = state.mode;
   const modes = [
     ['split','split','Сплит'], ['graph','nodes','Полный граф'],
@@ -186,6 +190,10 @@ export function renderTeamRoomView() {
         <span>${state.expanded ? 'Свернуть' : 'Развернуть весь промпт'}</span>${icon('down')}
       </button>
     </div>
+        <div class="member-tools">
+          <button class="btn btn-sm" data-action="open-add-member" ${terminal?'disabled':''}>+ Добавить роль</button>
+          ${retired.size ? `<button class="btn btn-sm" data-action="toggle-hide-retired" aria-pressed="${state.hideRetiredRoles}">Скрыть завершённых (${retired.size})</button>` : ''}
+        </div>
         ${graph(r,teamDef,state.runEvents,id)}
         ${mode==='split' && selectedAgentSnap ? `<h4>Журнал передач</h4><div class="team-history"></div>`:''}
       </div>` : ''}
@@ -203,9 +211,63 @@ export function renderTeamRoomView() {
         ${state.configure && selectedAgentSnap ? `<form id="configure" class="feed-stream">
           ${roleSummary(selectedAgentSnap)}
           ${roleMetrics(r,state.runEvents,id)}
-          ${roleCard({...selectedAgentSnap,agent_id:id})}<button class="btn btn-primary">Применить</button></form>`
+          ${inspector(selectedAgentSnap,id,entry,retired.has(id),terminal)}</form>`
           : `<div id="run-feed-stream" class="feed-stream"></div>`}
-        ${state.configure && selectedAgentSnap ? '' : renderRunComposer(r,memberIds,isActivelyRunning)}
+        ${state.configure && selectedAgentSnap ? '' : `<aside class="pending-run" hidden></aside>${renderRunComposer({...r,entry_agent_id:entry},memberIds,isActivelyRunning)}`}
       </div>` : ''}
     </div>`;
+}
+
+function inspector(m,id,entry,retired,terminal) {
+  const info = [
+    retired && 'Завершён',
+    m.origin === 'user' && 'Добавлен пользователем',
+    m.origin === 'spawned' && 'Помощник',
+    m.scope === 'temporary' ? 'Временная роль' : m.origin && m.origin !== 'static' && 'Постоянная роль',
+    m.parent_role && 'Родитель @'+m.parent_role,
+    m.ttl_turns && 'Лимит ходов '+Number(m.ttl_turns),
+    m.retired_at && new Date(m.retired_at).toLocaleString('ru-RU'),
+    m.retire_reason === 'removed_by_user' ? 'Удалён пользователем' : m.retire_reason,
+  ].filter(Boolean);
+  const hint = id === entry ? 'Ведущую роль входа нельзя удалить' : '';
+  return `${info.length ? `<p class="role-info">${escapeHTML(info.join(' · '))}</p>` : ''}
+    ${retired ? '' : roleCard({...m,agent_id:id})}
+    <div class="member-tools">
+      <button type="button" class="btn btn-sm btn-danger" data-action="remove-run-member"
+        data-agent="${escapeHTML(id)}" title="${hint}" ${hint || retired || terminal ? 'disabled' : ''}>Удалить роль</button>
+      <button class="btn btn-sm btn-primary" ${retired ? 'disabled' : ''}>Применить</button>
+    </div>`;
+}
+
+export function openMemberModal(removeId) {
+  const r = state.activeRun;
+  if (!r) return;
+  const {ids,entry,retired} = graphTopology(state.catalog.teams.find(t=>t.id===r.team_id),r);
+  if (isTerminalRunStatus(r.status) || (removeId && (removeId===entry || retired.has(removeId)))) return;
+  const modal = document.getElementById('modal-root');
+  const checks = (name,items) => items.map(id => `<label class="skill-chip">
+    <input type="checkbox" name="${name}" value="${escapeHTML(id)}" ${name==='peers' && id===entry?'checked':''}>
+    ${escapeHTML(id)}</label>`).join('');
+  const title = removeId ? 'Удалить роль' : 'Добавить роль';
+  modal.innerHTML = `<form class="modal-card member-dialog" role="dialog" aria-labelledby="member-title"
+      id="form-${removeId?'remove':'add'}-run-member" data-run="${escapeHTML(r.id)}" data-agent="${escapeHTML(removeId || '')}">
+    <h3 id="member-title">${title}</h3>
+    <div class="modal-body">
+      ${removeId ? `Завершить работу @${escapeHTML(removeId)}? Текущий ход будет отменён. Журнал и метрики сохранятся.` : `
+      <label class="form-group">ID роли<input type="text" name="role_id" required autocomplete="off" placeholder="reviewer"></label>
+      ${roleCard({id:'new',persona_id:state.catalog.personas[0]?.id})}
+      <div class="role">
+        ${field('workspace_mode','Режим папки','shared',['shared','worktree'],{shared:'Общая',worktree:'Git worktree'})}
+        ${field('workspace_access','Права на папку','readonly',['readonly','readwrite'],{readonly:'Только чтение',readwrite:'Чтение и запись'})}
+      </div>
+      <fieldset><legend>Связи с участниками</legend>${checks('peers',ids.filter(id=>!retired.has(id)))}</fieldset>
+      <fieldset><legend>Скиллы</legend>${checks('skills',state.catalog.skills.map(s=>s.id)) || 'Нет доступных скиллов'}</fieldset>
+      <label class="form-group">Первое задание<textarea name="initial_task" rows="2" placeholder="Необязательно"></textarea></label>`}
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="btn" data-action="close-modal">Отмена</button>
+      <button type="submit" class="btn ${removeId?'btn-danger':'btn-primary'}">${title}</button>
+    </div></form>`;
+  modal.classList.remove('hidden');
+  modal.querySelector('[name=role_id], [data-action=close-modal]').focus();
 }

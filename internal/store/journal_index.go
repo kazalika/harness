@@ -9,11 +9,16 @@ import (
 // increasing journals. Gaps, blank lines and variable-length records are OK.
 const checkpointStride = 128
 
-type checkpoint struct{ seq, offset int64 }
+type checkpoint struct {
+	Seq    int64 `json:"seq"`
+	Offset int64 `json:"offset"`
+}
+
 type journalIndex struct {
 	file      os.FileInfo
 	points    []checkpoint
 	count     int64
+	minSeq    int64
 	maxSeq    int64
 	unordered bool
 }
@@ -26,6 +31,9 @@ func (idx *journalIndex) add(ev Event, offset int64) {
 	if !idx.unordered && idx.count%checkpointStride == 0 {
 		idx.points = append(idx.points, checkpoint{ev.Seq, offset})
 	}
+	if idx.count == 0 || ev.Seq < idx.minSeq {
+		idx.minSeq = ev.Seq
+	}
 	idx.maxSeq = max(idx.maxSeq, ev.Seq)
 	idx.count++
 }
@@ -35,9 +43,9 @@ func (idx *journalIndex) matches(info os.FileInfo) bool {
 }
 
 func (idx *journalIndex) offset(after int64) int64 {
-	i := sort.Search(len(idx.points), func(i int) bool { return idx.points[i].seq > after })
+	i := sort.Search(len(idx.points), func(i int) bool { return idx.points[i].Seq > after })
 	if i == 0 {
 		return 0
 	}
-	return idx.points[i-1].offset
+	return idx.points[i-1].Offset
 }

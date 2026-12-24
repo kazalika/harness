@@ -3,10 +3,10 @@ import { escapeHTML as esc } from '../markdown.js';
 import { icon } from '../icons.js';
 import { state, effortNames, providerNames, accessNames, getActiveProfileTiers, getAllAvailableModels, getModelsForBackend, defaultModelForBackend } from '../api.js';
 
-function field(key, label, value, options, labels = {}) {
+export function field(key, label, value, options, labels = {}) {
   const base = options.filter(Boolean);
   const choices = value && !base.includes(value) ? [value, ...base] : [...new Set(base)];
-  return `<label>${label}${picker(`data-field="${key}"`, `${choices.map(v =>
+  return `<label>${label}${picker(`data-field="${key}" name="${key}"`, `${choices.map(v =>
     `<option value="${esc(v)}" ${v === value ? 'selected' : ''}>${esc(Object.hasOwn(labels,v) ? labels[v] : v)}</option>`).join('')}`, `${label}`)}</label>`;
 }
 

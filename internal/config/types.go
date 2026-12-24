@@ -396,6 +396,11 @@ type TeamDefaults struct {
 
 // TeamMember describes a single role instance in a team.
 type TeamMember struct {
+	CanSpawn             bool     `yaml:"can_spawn,omitempty" json:"can_spawn,omitempty"`
+	MaxSpawnedChildren   int      `yaml:"max_spawned_children,omitempty" json:"max_spawned_children,omitempty"`
+	AllowedSpawnPersonas []string `yaml:"allowed_spawn_personas,omitempty" json:"allowed_spawn_personas,omitempty"`
+	AllowRecursiveSpawn  bool     `yaml:"allow_recursive_spawn,omitempty" json:"allow_recursive_spawn,omitempty"`
+
 	ID              string          `yaml:"id" json:"id"`
 	Persona         string          `yaml:"persona" json:"persona"`
 	Tier            string          `yaml:"tier,omitempty" json:"tier,omitempty"`

@@ -7,25 +7,31 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const subscriberBufferSize = 256
 
 type eventJournal struct {
-	writer    journalWriter
-	mu        sync.Mutex
-	filePath  string
-	scope     string
-	targetID  string
-	nextSeq   int64
-	index     journalIndex
-	subs      map[uint64]chan Event
-	nextSubID uint64
-	onPublish func(Event)
+	rotateBytes   *atomic.Int64
+	state         RunCheckpoint
+	archivedCount int64
+	readOnly      bool
+	writer        journalWriter
+	mu            sync.Mutex
+	filePath      string
+	scope         string
+	targetID      string
+	nextSeq       int64
+	index         journalIndex
+	subs          map[uint64]chan Event
+	nextSubID     uint64
+	onPublish     func(Event)
 }
 
 func newEventJournal(filePath, scope, targetID string, onPublish func(Event)) *eventJournal {
@@ -86,7 +92,9 @@ func scanJournal(src io.Reader, offset int64, repair *os.File, visit func(Event,
 	}
 }
 
-func (j *eventJournal) initLocked() error {
+func (j *eventJournal) initLocked() error { return j.loadLocked(true) }
+
+func (j *eventJournal) loadLocked(repair bool) error {
 	if j.writer.retired {
 		return ErrNotFound
 	}
@@ -99,30 +107,71 @@ func (j *eventJournal) initLocked() error {
 			return err
 		}
 		if j.index.matches(info) {
-			return nil
+			if !repair || !j.readOnly {
+				return nil
+			}
+		} else {
+			if err := j.closeWriterLocked(); err != nil {
+				return err
+			}
+			j.invalidateLocked()
 		}
-		if err := j.closeWriterLocked(); err != nil {
+	}
+	cp, err := j.loadCheckpoint()
+	if err != nil {
+		return err
+	}
+	var f, fix *os.File
+	if repair {
+		if err = os.MkdirAll(filepath.Dir(j.filePath), 0755); err != nil {
 			return err
 		}
-		j.invalidateLocked()
-	}
-	if err := os.MkdirAll(filepath.Dir(j.filePath), 0755); err != nil {
-		return fmt.Errorf("mkdir journal dir: %w", err)
-	}
-	f, err := os.OpenFile(j.filePath, os.O_RDWR|os.O_CREATE, 0644)
-	if err != nil {
-		return fmt.Errorf("open journal %s: %w", j.filePath, err)
+		f, err = os.OpenFile(j.filePath, os.O_RDWR|os.O_CREATE, 0644)
+		fix = f
+	} else {
+		f, err = os.Open(j.filePath)
 	}
 	var idx journalIndex
-	err = scanJournal(f, 0, f, idx.add)
 	if err == nil {
-		idx.file, err = f.Stat()
+		var duplicates int
+		err = scanJournal(f, 0, fix, func(ev Event, offset int64) {
+			if ev.Seq <= cp.CheckpointSeq {
+				duplicates++
+				return
+			}
+			idx.add(ev, offset)
+			if j.scope == "run" {
+				cp.apply(ev)
+			}
+		})
+		if err == nil && duplicates > 0 {
+			last := cp.ArchivedSegments[len(cp.ArchivedSegments)-1]
+			if idx.count != 0 || duplicates != last.EventCount {
+				err = errors.New("unexpected checkpoint overlap")
+			} else {
+				err = j.verifyOverlap(f, last)
+				if err == nil && repair {
+					if err = f.Truncate(0); err == nil {
+						err = f.Sync()
+					}
+				}
+			}
+		}
+		if err == nil {
+			idx.file, err = f.Stat()
+		}
+		if err = errors.Join(err, f.Close()); err != nil {
+			return fmt.Errorf("scan journal %s: %w", j.filePath, err)
+		}
+	} else if repair || !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	if err = errors.Join(err, f.Close()); err != nil {
-		return fmt.Errorf("scan journal %s: %w", j.filePath, err)
+	j.archivedCount = 0
+	for _, m := range cp.ArchivedSegments {
+		j.archivedCount += int64(m.EventCount)
 	}
-	j.nextSeq = idx.maxSeq + 1
-	j.index = idx
+	j.nextSeq = max(idx.maxSeq, cp.CheckpointSeq) + 1
+	j.index, j.state, j.readOnly = idx, cp, !repair
 	return nil
 }
 
@@ -185,6 +234,14 @@ func (j *eventJournal) append(eventType, agentID string, payload any) (Event, er
 		return Event{}, err
 	}
 	j.nextSeq++
+	if j.scope == "run" {
+		j.state.apply(ev)
+		// The append has committed. Never report it as failed because maintenance
+		// failed: a caller retry would enqueue the same message twice.
+		if err := j.rotateLocked(); err != nil {
+			log.Printf("rotate journal %s: %v", j.filePath, err)
+		}
+	}
 
 	for id, ch := range j.subs {
 		select {
@@ -218,37 +275,7 @@ func (j *eventJournal) readAfterLocked(afterSeq int64) ([]Event, error) {
 	if err := j.flushLocked(); err != nil {
 		return nil, err
 	}
-	f, err := os.Open(j.filePath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("open journal %s: %w", j.filePath, err)
-	}
-	defer f.Close()
-
-	var events []Event
-	offset := j.index.offset(afterSeq)
-	if offset > 0 {
-		info, err := f.Stat()
-		if err != nil {
-			return nil, err
-		}
-		if !j.index.matches(info) {
-			offset = 0
-		} else if _, err = f.Seek(offset, io.SeekStart); err != nil {
-			return nil, err
-		}
-	}
-	err = scanJournal(f, offset, nil, func(ev Event, _ int64) {
-		if ev.Seq > afterSeq {
-			events = append(events, ev)
-		}
-	})
-	if err != nil {
-		return nil, fmt.Errorf("read journal %s: %w", j.filePath, err)
-	}
-	return events, nil
+	return j.readRangeLocked(afterSeq, 0, 0)
 }
 
 func (j *eventJournal) subscribe(afterSeq int64) ([]Event, <-chan Event, func(), error) {

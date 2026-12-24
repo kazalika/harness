@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"harness/internal/adapter"
 	"harness/internal/config"
@@ -120,6 +121,31 @@ func (rt *runRuntime) isTerminalOrCompleting() bool {
 		rt.pendingCompletion != nil
 }
 
+const (
+	maxBatchMessages = 16
+	maxBatchRunes    = 48000
+)
+
+// The queue already has priority/FIFO order. Admit an oversized first
+// message alone so the head of the queue can always make progress.
+func claimBatch(box []queuedMessage) ([]queuedMessage, []queuedMessage) {
+	n, runes := 0, 0
+	for n < len(box) && n < maxBatchMessages {
+		runes += utf8.RuneCountInString(box[n].Summary)
+		for _, ref := range box[n].ArtifactRefs {
+			runes += utf8.RuneCountInString(ref)
+		}
+		if n > 0 && runes > maxBatchRunes {
+			break
+		}
+		n++
+	}
+	if n == len(box) {
+		return box, nil
+	}
+	return box[:n:n], box[n:]
+}
+
 // stepDispatch inspects queues and budgets, spawns eligible turn goroutines, and returns true if the run loop should exit.
 func (rt *runRuntime) stepDispatch(ctx context.Context) bool {
 	gate := &rt.engine.drain.dispatch
@@ -146,12 +172,16 @@ func (rt *runRuntime) stepDispatch(ctx context.Context) bool {
 	now := time.Now()
 
 	pendingMessages := 0
-	waitingHuman := false
+	waitingOrDraining := false
 
 	for _, id := range rt.memberOrder {
 		ag := rt.agents[id]
+		if ag.draining {
+			waitingOrDraining = true
+			continue
+		}
 		if ag.status == store.AgentStatusWaitingApproval || ag.status == store.AgentStatusWaitingUser {
-			waitingHuman = true
+			waitingOrDraining = true
 		}
 
 		box := rt.inboxes[id]
@@ -227,7 +257,9 @@ func (rt *runRuntime) stepDispatch(ctx context.Context) bool {
 		if reserve {
 			rt.wrapupTurnsUsed++
 		}
-		rt.inboxes[id] = nil
+		box, rt.inboxes[id] = claimBatch(box)
+		turnCtx, ag.turnCancel = context.WithCancel(turnCtx)
+		ag.turnDone = make(chan struct{})
 		ag.inTurn = true
 		rt.activeTurns++
 		pendingMessages -= len(box)
@@ -245,7 +277,7 @@ func (rt *runRuntime) stepDispatch(ctx context.Context) bool {
 	shouldWaitUser := false
 	lastEntryOut := ""
 	waitActorID := rt.entryID
-	if rt.activeTurns == 0 && pendingMessages == 0 && !waitingHuman && !rt.status.IsTerminal() {
+	if rt.activeTurns == 0 && pendingMessages == 0 && !waitingOrDraining && !rt.status.IsTerminal() {
 		if entryAg := rt.agents[rt.entryID]; entryAg != nil {
 			lastEntryOut = entryAg.lastOutput
 		}
@@ -366,6 +398,7 @@ func (rt *runRuntime) triggerWrapUp(reason string) {
 	}
 	rt.wrappingUp = true
 	rt.wrapupPending = true
+	rt.signalProcessesLocked()
 	rt.wrapupReason = reason
 	rt.status = store.RunStatusWrappingUp
 

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,6 +18,9 @@ import (
 )
 
 func TestHotExec(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("in-place unix.Exec hot restart test is POSIX-only")
+	}
 	home := t.TempDir()
 	bin := filepath.Join(home, "harness")
 	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {

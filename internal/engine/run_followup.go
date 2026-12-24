@@ -66,6 +66,7 @@ func (e *Engine) SendUserMessage(ctx context.Context, runID, targetAgentID, text
 	if !ok {
 		return fmt.Errorf("team %q not found", rec.TeamID)
 	}
+	team = runTeam(team, rec.Topology)
 
 	target := strings.TrimSpace(targetAgentID)
 	if target == "" {
@@ -146,7 +147,7 @@ func (e *Engine) sendUserMessageActive(ctx context.Context, rt *runRuntime, runI
 
 	rt.mu.Lock()
 	ag, exists := rt.agents[target]
-	if !exists {
+	if !exists || ag.draining {
 		rt.mu.Unlock()
 		return fmt.Errorf("agent %q not found in run %q", target, runID)
 	}

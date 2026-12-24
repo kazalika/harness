@@ -205,3 +205,23 @@ func TestConcurrentRunJournalAndArtifactCAS(t *testing.T) {
 		t.Fatalf("DeleteRun with 0555 staged dirs failed: %v", err)
 	}
 }
+
+func TestRunTopologyCacheIsolation(t *testing.T) {
+	now := time.Now().UTC()
+	rec := RunRecord{
+		Topology: &RunTopology{Members: []RunTopologyMember{{ID: "a", Skills: []string{"skill"}, LastPeers: []string{"peer"}, AllowedSpawnPersonas: []string{"persona"}, RetiredAt: &now}}, Adjacency: map[string][]string{"b": {"c"}}},
+		Agents:   map[string]AgentStateSnapshot{"a": {RetiredAt: &now}},
+	}
+	cp := cloneRunRecord(rec)
+	m := &cp.Topology.Members[0]
+	m.ID = "changed"
+	m.Skills[0], m.LastPeers[0], m.AllowedSpawnPersonas[0] = "", "", ""
+	*m.RetiredAt = time.Time{}
+	*cp.Agents["a"].RetiredAt = time.Time{}
+	cp.Topology.Adjacency["b"][0] = ""
+	delete(cp.Topology.Adjacency, "b")
+	orig := rec.Topology.Members[0]
+	if orig.ID != "a" || orig.Skills[0] != "skill" || orig.LastPeers[0] != "peer" || orig.AllowedSpawnPersonas[0] != "persona" || orig.RetiredAt.IsZero() || rec.Agents["a"].RetiredAt.IsZero() || rec.Topology.Adjacency["b"][0] != "c" {
+		t.Fatal("copyRun leaked topology mutations")
+	}
+}

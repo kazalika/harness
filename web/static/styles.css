@@ -2603,3 +2603,28 @@ textarea[data-context-key] {min-height:64px}
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* Team room membership and history */
+.member-tools {display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px}
+.member-tools [aria-pressed=true] {color:var(--blue);background:var(--blue-12)}
+.node .lifecycle {fill:var(--blue);font-weight:700}
+.node.retired .frame,.wire.retired {stroke-dasharray:5 4}
+.node.retired {opacity:.88}
+.wire.retired {opacity:.72}
+#form-remove-run-member .btn-danger {color:var(--red);border:1px solid var(--red-40)}
+.role-info,.member-event {font-size:var(--sm);color:var(--muted);overflow-wrap:anywhere}
+.member-event {border-left:2px solid var(--blue);padding:6px 10px}
+.member-dialog {max-width:620px;gap:12px}
+.member-dialog .modal-body {padding-right:6px;overflow-wrap:anywhere}
+.member-dialog .role {padding:0;background:transparent;border:0;margin-bottom:10px}
+.member-dialog .role strong {display:none}
+.member-dialog fieldset {border:var(--border);margin:10px 0;padding:8px;min-width:0;max-height:130px;overflow:auto}
+.member-dialog legend {font-size:var(--sm);color:var(--muted);padding:0 4px}
+.member-dialog .skill-chip {display:inline-flex;min-height:28px;max-width:100%;margin:2px}
+.member-dialog textarea {min-height:60px}
+.history-page {align-self:center;flex:none;margin:6px auto}
+.pending-run {flex:none;overflow:auto;max-height:30vh;padding:0 12px 8px;background:var(--paper-2);border-top:var(--border)}
+.pending-title {position:sticky;top:0;z-index:1;display:flex;justify-content:space-between;gap:8px;padding:6px 0;background:var(--paper-2);font-size:12px;font-weight:600}
+.pending-run.has-more-below .pending-title::after {content:"Ещё ниже ↓";color:var(--blue)}
+.pending-run .perm-actions {flex-wrap:wrap}
+.member-dialog input[type=text] {min-height:var(--ctrl-h-md);line-height:1.3}

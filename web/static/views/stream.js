@@ -29,6 +29,14 @@ export function follow() {
   current.nextElementSibling.hidden = true;
 }
 
+// A prepend is an explicit request to read history, even on a short feed.
+export function restoreHistoryPosition(feed, top) {
+  feed.scrollTop = top;
+  if (current !== feed) return;
+  scrollLocked = true;
+  lastTop = feed.scrollTop;
+}
+
 export function isFollowing(el) {
   if (el === current) updateScroll();
   return !scrollLocked;

@@ -19,10 +19,11 @@ install: build
 
 cross:
 	@mkdir -p dist
-	GOOS=linux  GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="$(LDFLAGS)" -o dist/harness-linux-amd64  ./cmd/harness
-	GOOS=linux  GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="$(LDFLAGS)" -o dist/harness-linux-arm64  ./cmd/harness
-	GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="$(LDFLAGS)" -o dist/harness-darwin-arm64 ./cmd/harness
-	GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="$(LDFLAGS)" -o dist/harness-darwin-amd64 ./cmd/harness
+	GOOS=linux   GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="$(LDFLAGS)" -o dist/harness-linux-amd64       ./cmd/harness
+	GOOS=linux   GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="$(LDFLAGS)" -o dist/harness-linux-arm64       ./cmd/harness
+	GOOS=darwin  GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="$(LDFLAGS)" -o dist/harness-darwin-arm64      ./cmd/harness
+	GOOS=darwin  GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="$(LDFLAGS)" -o dist/harness-darwin-amd64      ./cmd/harness
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="$(LDFLAGS)" -o dist/harness-windows-amd64.exe ./cmd/harness
 
 release-check:
 	./scripts/release-check.sh

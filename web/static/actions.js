@@ -6,7 +6,7 @@ import {escapeHTML} from './markdown.js';
 import {state, api, toast, normalizeAutonomyUI, formatAutonomyBadge, getSystemDefaultAutonomy, getActiveProfileTiers, defaultModelForBackend, renderBackendModelOptionsHTML} from './api.js';
 import {selectLibraryEntity, starterTemplateForKind, kindMeta} from './views/library.js';
 import {builder, models} from './views/role_builder.js';
-import {isActivelyExecutingRunStatus} from './views/room.js';
+import {openMemberModal, isActivelyExecutingRunStatus} from './views/room.js';
 
 // Resolve session identity at event time, including after asynchronous navigation.
 export function bindActions({
@@ -14,7 +14,7 @@ export function bindActions({
   saveQuotaInterval, refreshQuota, renderMainStage, renderSidebar,
   setMode, expandGoal, previewLaunch, isConnected,
   loadChatsList, openPromoteModal, currentSession, loadRunsList,
-  openArtifact, loadCatalog,
+  openArtifact, loadCatalog, moveRunWindow,
 }) {
   bindTopbarEvents({selectChat, selectRun, closeSessionStreams, renderAll});
   // Click delegation
@@ -31,11 +31,27 @@ export function bindActions({
       case 'refresh-quota':
         await refreshQuota();
         break;
+      case 'open-add-member':
+      case 'remove-run-member':
+        openMemberModal(target.dataset.agent);
+        break;
+      case 'toggle-hide-retired':
+        state.hideRetiredRoles = !state.hideRetiredRoles;
+        renderMainStage();
+        break;
+      case 'load-earlier-run-events':
+      case 'load-newer-run-events':
+        await moveRunWindow(target, action === 'load-earlier-run-events');
+        break;
       case 'room-metrics':
         state.roomMetrics=!state.roomMetrics;
         renderMainStage();
         break;
       case 'follow':
+        if (state.tab === 'runs' && state.runWindowStart != null) {
+          state.runWindowStart = null;
+          renderMainStage();
+        }
         follow();
         break;
       case 'metrics':
@@ -250,6 +266,7 @@ export function bindActions({
       case 'filter-agent':
         state.configure = false;
         if (state.mode === 'graph') setMode('split');
+        state.runWindowStart = null;
         state.runAgentFilter = target.dataset.agent || 'all';
         state.runMsgTarget = draftTarget(state.activeRunId) || (state.runAgentFilter !== 'all' ? state.runAgentFilter : '');
         renderMainStage();

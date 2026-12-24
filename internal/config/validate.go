@@ -371,6 +371,9 @@ func (w *Workspace) validateTeamLocked(expectedID string, t *Team, activePS stri
 	if strings.TrimSpace(t.Name) == "" {
 		add("team name is required")
 	}
+	if len(t.Members) > 32 {
+		add("team exceeds 32 active members")
+	}
 	if len(t.Members) == 0 {
 		add("team must define at least one member")
 		return issues
@@ -386,6 +389,17 @@ func (w *Workspace) validateTeamLocked(expectedID string, t *Team, activePS stri
 			add(fmt.Sprintf("duplicate member id %q", m.ID))
 		}
 		memberIDs[m.ID] = true
+		if m.MaxSpawnedChildren < 0 {
+			add(fmt.Sprintf("member %q max_spawned_children cannot be negative", m.ID))
+		}
+		if m.AllowRecursiveSpawn && !m.CanSpawn {
+			add(fmt.Sprintf("member %q allow_recursive_spawn requires can_spawn", m.ID))
+		}
+		for _, persona := range m.AllowedSpawnPersonas {
+			if _, ok := w.Personas[persona]; !ok {
+				add(fmt.Sprintf("member %q allowed_spawn_personas references unknown persona %q", m.ID, persona))
+			}
+		}
 		if m.CanComplete {
 			hasCompleter = true
 		}

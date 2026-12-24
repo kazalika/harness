@@ -104,26 +104,35 @@ function summarize(events) {
   return summary;
 }
 
-// A run snapshot owns membership. Catalog data only supplies defaults and
-// ordering. Previews and placeholders without a snapshot use the template.
-export function graphTopology(team, run) {
+// Persisted topology owns membership and routing. Legacy runs use snapshot
+// membership with catalog ordering and routing, previews use the template.
+export function graphTopology(team, run, hideRetired = false) {
+  const topology = Array.isArray(run.topology?.members) ? run.topology : null;
+  if (topology) team = topology;
   const members = new Map((team?.members || []).map(m => [m.id, m]));
   const agents = run.agents ?? {};
-  const ids = [...new Set([...members.keys(), ...Object.keys(agents)])]
+  const all = topology ? [...members.keys()] : [...new Set([...members.keys(), ...Object.keys(agents)])]
     .filter(id => id && (run.agents == null || Object.hasOwn(agents, id)));
-  const entry = run.entry_agent_id || team?.entry;
+  const retired = new Set(all.filter(id => members.get(id)?.retired_at ||
+    agents[id]?.retired_at || agents[id]?.status === 'retired'));
+  const ids = hideRetired ? all.filter(id => !retired.has(id)) : all;
+  const entry = topology?.entry || run.entry_agent_id || team?.entry;
   const present = new Set(ids);
-  const adj = Object.fromEntries(ids.map(id => [
-    id, (team?.adjacency?.[id] ?? []).filter(peer => present.has(peer)),
-  ]));
-  return {ids, entry, adj, members, agents};
+  const adj = Object.fromEntries(ids.map(id => {
+    const m = members.get(id) || agents[id];
+    const peers = retired.has(id)
+      ? (m.last_peers?.length ? m.last_peers : [m.parent_role])
+      : team?.adjacency?.[id] || [];
+    return [id, peers.filter(peer => present.has(peer))];
+  }));
+  return {ids, entry, adj, members, agents, retired, topology};
 }
 
 export function teamSheet(team, run = {}, events = [], selected, mini = false) {
-  const {ids, entry, adj, members, agents} = graphTopology(team, run);
+  const {ids, entry, adj, members, agents, retired, topology} = graphTopology(team, run, !mini && state.hideRetiredRoles);
   if (!ids.length) return '';
   // Without a catalog, group disconnected participants into one lane column.
-  const levels = !team && ids.length > 1 && ids.includes(entry)
+  const levels = !topology && !team && ids.length > 1 && ids.includes(entry)
     ? [[entry], ids.filter(id => id !== entry)] : layers(ids, entry, adj);
   const tiers = getActiveProfileTiers();
   const {pairs, context, pending, tools} = events instanceof GraphSummary ? events : summarize(events);
@@ -132,7 +141,7 @@ export function teamSheet(team, run = {}, events = [], selected, mini = false) {
     level.map((id, lane) => {
       const a = { ...members.get(id), ...run.member_overrides?.[id], ...agents[id] };
       const access = normalizeAutonomyUI(a.autonomy || run.autonomy || team?.defaults?.autonomy);
-      const key = a.status || 'idle';
+      const key = retired.has(id) ? "retired" : a.status || 'idle';
       const persona = a.persona_id || a.persona;
       const tier = a.tier || state.catalog.personas.find((p) => p.id === persona)?.default_tier || 'coder';
       const model = a.model || tiers[tier]?.model || a.backend || tier;
@@ -147,7 +156,8 @@ export function teamSheet(team, run = {}, events = [], selected, mini = false) {
               ? '○'
               : '●';
       if (key.startsWith('waiting')) label = 'Ждёт ответа';
-      if (active(id)) {
+      if (retired.has(id)) { icon = "✓"; label = "В архиве"; }
+      else if (active(id)) {
         const finished = ['completed','failed','cancelled'].includes(tools.get(id)?.tool_status);
         const tool = !finished && (tools.get(id)?.tool_name || a.current_tool);
         icon = tool ? '⚙' : '●';
@@ -156,7 +166,9 @@ export function teamSheet(team, run = {}, events = [], selected, mini = false) {
         icon = '◷';
         label = 'В очереди (' + pending.get(id) + ')';
       }
-      return { id, stage, lane, roleTitle: '@' + id, model, access, state: { key, icon, label } };
+      const badge = retired.has(id) ? 'Завершён' : a.scope === 'temporary' ? 'Врем.'
+        : ['spawned','user'].includes(a.origin) ? '+Динам.' : '';
+      return { badge, retired: retired.has(id), id, stage, lane, roleTitle: '@' + id, model, access, state: { key, icon, label } };
     }),
   );
   const stages = new Map(nodes.map((a) => [a.id, a.stage]));
@@ -164,7 +176,8 @@ export function teamSheet(team, run = {}, events = [], selected, mini = false) {
   function add(from, to, message) {
     if (!stages.has(from) || !stages.has(to) || from === to) return;
     const key = JSON.stringify([from, to]);
-    const edge = links.get(key) || { from, to, isCycleBackEdge: stages.get(to) <= stages.get(from) };
+    if (topology && message && !links.has(key)) return;
+    const edge = links.get(key) || { retired: retired.has(from) || retired.has(to), from, to, isCycleBackEdge: stages.get(to) <= stages.get(from) };
     if (message) {
       edge.count = message.count;
       edge.queued = message.queued;
@@ -299,7 +312,7 @@ function blueprint(data, width, mini, selected, action, runId) {
       if (edges.some((v) => v !== e && !v.isCycleBackEdge && v.to === e.to)) joints.add(mid + ',' + ey);
     }
     const marker = 'url(#' + prefix + 'arrow)';
-    return `<path class="wire ${e.queued ? "queued" : e.count ? "used" : "unused"} ${linked ? 'linked' : ''} ${live ? 'live' : ''} ${back ? 'cycle' : ''}" d="${d}" marker-end="${marker}" ${e.bidirectional ? 'marker-start="' + marker + '"' : ''}><title>${title}</title></path>
+    return `<path class="wire ${e.retired ? "retired" : ""} ${e.queued ? "queued" : e.count ? "used" : "unused"} ${linked ? 'linked' : ''} ${live ? 'live' : ''} ${back ? 'cycle' : ''}" d="${d}" marker-end="${marker}" ${e.bidirectional ? 'marker-start="' + marker + '"' : ''}><title>${title}</title></path>
       ${badge ? `<text class="t-data count" x="${labelX}" y="${ty}" text-anchor="middle">${count}</text>` : ''}
 `;
   }
@@ -310,7 +323,7 @@ function blueprint(data, width, mini, selected, action, runId) {
     const title = a.roleTitle + ' · ' + a.model + ' · ' + (accessNames[a.access] || a.access);
     const chosen = a.id === selected;
     const fit = (s, n) => escapeHTML(s.length > n ? s.slice(0, n - 1) + '…' : s);
-    return `<g transform="translate(${p.x} ${p.y})" aria-pressed="${chosen}" class="node agent-card ${chosen ? 'lock' : ''} ${chosen ? 'selected' : ''} ${state.key.startsWith('waiting') ? 'waiting' : ['running','thinking','tool'].includes(state.key) ? 'working' : ''}"
+    return `<g transform="translate(${p.x} ${p.y})" aria-pressed="${chosen}" class="node agent-card ${a.retired ? "retired" : ""} ${chosen ? 'lock' : ''} ${chosen ? 'selected' : ''} ${state.key.startsWith('waiting') ? 'waiting' : ['running','thinking','tool'].includes(state.key) ? 'working' : ''}"
       data-action="${action}" data-agent="${escapeHTML(a.id)}" data-id="${escapeHTML(mini ? runId : a.id)}" role="button" aria-label="${escapeHTML(title)}" tabindex="0">
       <title>${escapeHTML(title)}</title>
       <g class="node-k" data-access="${escapeHTML(a.access)}">
@@ -322,8 +335,8 @@ function blueprint(data, width, mini, selected, action, runId) {
         mini
           ? `<text x="36" y="15" class="t-data" text-anchor="middle">${num}</text>`
           : `<rect class="node-head" width="${w}" height="20"/><path d="M0 20H${w}" stroke="currentColor" opacity=".28"/>
-        <text x="10" y="14" class="t-data model">${num}</text>
-        <text x="${w - 10}" y="14" text-anchor="end" class="t-data model">${fit(a.model, Math.floor((w - 48) / 6.3))}</text>
+        <text x="10" y="14" class="t-data model ${a.badge ? "lifecycle" : ""}">${a.badge || num}</text>
+        <text x="${w - 10}" y="14" text-anchor="end" class="t-data model">${fit(a.model, Math.floor((w - (a.badge ? 84 : 48)) / 6.3))}</text>
         <text x="10" y="38" class="t-role">${fit(a.roleTitle, Math.floor((w - 20) / 7.6))}</text>
         <text x="10" y="55" class="t-data"><tspan class="${escapeHTML(state.key)}">${state.icon}</tspan> ${fit(state.label, Math.floor((w - 32) / 6.3))}</text>`
       }

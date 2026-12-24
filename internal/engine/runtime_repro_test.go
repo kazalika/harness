@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -212,6 +213,9 @@ func TestRuntimeStagingLeavesOtherPathsAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(script, filepath.Join(root, "link")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable on Windows without elevation: %v", err)
+		}
 		t.Fatal(err)
 	}
 	if err := os.Link(script, filepath.Join(root, "hardlink")); err != nil {
@@ -233,7 +237,7 @@ func TestRuntimeStagingLeavesOtherPathsAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o755 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o755 {
 		t.Fatalf("changed worktree file to %o", info.Mode().Perm())
 	}
 }

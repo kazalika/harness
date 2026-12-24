@@ -19,6 +19,7 @@ func (rt *runRuntime) registerMember(m config.TeamMember, hasMeta bool) (string,
 		AgentID:        m.ID,
 		IsTeamRun:      true,
 		CanComplete:    m.CanComplete,
+		CanSpawn:       m.CanSpawn,
 		AllowWorktree:  rt.isGitRepo,
 		HasHarnessMeta: hasMeta,
 	})
@@ -234,7 +235,7 @@ func (e *Engine) SetRunAutonomy(ctx context.Context, runID string, targetAgentID
 			active = false
 		} else if target != "" {
 			ag, exists := rt.agents[target]
-			if !exists {
+			if !exists || ag.draining {
 				rt.mu.Unlock()
 				return nil, fmt.Errorf("agent %q not found in run %q", target, runID)
 			}
@@ -311,7 +312,7 @@ func (e *Engine) SetRunAutonomy(ctx context.Context, runID string, targetAgentID
 		return nil, err
 	}
 	if target != "" {
-		if _, exists := rec.Agents[target]; !exists {
+		if snap, exists := rec.Agents[target]; !exists || snap.RetiredAt != nil {
 			return nil, fmt.Errorf("agent %q not found in run %q", target, runID)
 		}
 	}
@@ -331,6 +332,9 @@ func (e *Engine) SetRunAutonomy(ctx context.Context, runID string, targetAgentID
 		} else {
 			now := time.Now().UTC()
 			for id, snap := range r.Agents {
+				if snap.RetiredAt != nil {
+					continue
+				}
 				snap.Autonomy = string(norm)
 				snap.UpdatedAt = now
 				r.Agents[id] = snap
@@ -415,6 +419,7 @@ func (e *Engine) UpdateRunMember(ctx context.Context, runID, agentID string, pat
 	if !ok {
 		return nil, fmt.Errorf("team %q not found", rec.TeamID)
 	}
+	team = runTeam(team, rec.Topology)
 	baseMember, exists := team.MemberByID(agentID)
 	if !exists {
 		return nil, fmt.Errorf("agent %q not found in run %q (team %q)", agentID, runID, team.ID)
@@ -437,7 +442,7 @@ func (e *Engine) UpdateRunMember(ctx context.Context, runID, agentID string, pat
 
 	if active {
 		ag, exists := rt.agents[agentID]
-		if !exists {
+		if !exists || ag.draining {
 			rt.mu.Unlock()
 			return nil, fmt.Errorf("agent %q not found in run %q", agentID, runID)
 		}
@@ -503,6 +508,13 @@ func (e *Engine) UpdateRunMember(ctx context.Context, runID, agentID string, pat
 		var pendingReqID string
 
 		rt.mu.Lock()
+		if rt.agents[agentID] != ag || ag.draining {
+			rt.mu.Unlock()
+			if newMCPTok != "" {
+				e.mcpSrv.UnregisterToken(newMCPTok)
+			}
+			return nil, ErrMembershipConflict
+		}
 		if rt.status != store.RunStatusRunning && rt.status != store.RunStatusWrappingUp {
 			rt.mu.Unlock()
 			if newMCPTok != "" {
@@ -528,6 +540,9 @@ func (e *Engine) UpdateRunMember(ctx context.Context, runID, agentID string, pat
 			}
 			if needSessionReset {
 				oldSess = ag.session
+				if oldSess != nil {
+					rt.closingProcs++
+				}
 				ag.session = nil
 				ag.providerSessionID = ""
 				if !ag.inTurn {
@@ -542,7 +557,7 @@ func (e *Engine) UpdateRunMember(ctx context.Context, runID, agentID string, pat
 
 		if active {
 			if oldSess != nil {
-				_ = oldSess.Close()
+				_ = rt.closeDetached(oldSess)
 			} else if liveSess != nil {
 				if modelOrEffortChanged {
 					_ = liveSess.SetModel(ctx, res.Model, res.Effort)
@@ -563,7 +578,11 @@ func (e *Engine) UpdateRunMember(ctx context.Context, runID, agentID string, pat
 				if r.MemberOverrides == nil {
 					r.MemberOverrides = make(map[string]store.RunMemberOverride)
 				}
+				if r.Agents[agentID].RetiredAt != nil {
+					return ErrMembershipConflict
+				}
 				r.MemberOverrides[agentID] = merged
+				applyTopologyOverride(r.Topology, agentID, merged)
 				if r.Agents == nil {
 					r.Agents = make(map[string]store.AgentStateSnapshot)
 				}
@@ -629,6 +648,7 @@ func (e *Engine) UpdateRunMember(ctx context.Context, runID, agentID string, pat
 			r.MemberOverrides = make(map[string]store.RunMemberOverride)
 		}
 		r.MemberOverrides[agentID] = merged
+		applyTopologyOverride(r.Topology, agentID, merged)
 		if r.Agents == nil {
 			r.Agents = make(map[string]store.AgentStateSnapshot)
 		}

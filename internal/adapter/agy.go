@@ -85,8 +85,9 @@ func (a *AgyAdapter) realGeminiDir() (string, error) {
 	return filepath.Join(home, ".gemini"), nil
 }
 
-// EnsureIsolatedGeminiDir prepares <StateDir>/agy-gemini with a POSIX symlink
-// antigravity-cli -> <RealGeminiDir>/antigravity-cli and an empty config/mcp_config.json.
+// EnsureIsolatedGeminiDir prepares <StateDir>/agy-gemini with isolated
+// config/mcp_config.json and linked (Unix) or safely synced (Windows)
+// antigravity-cli auth state from <RealGeminiDir>/antigravity-cli.
 func (a *AgyAdapter) EnsureIsolatedGeminiDir() (string, error) {
 	if strings.TrimSpace(a.cfg.StateDir) == "" {
 		return "", fmt.Errorf("AgyAdapter StateDir is required when IsolateGlobalMCP is enabled")
@@ -112,16 +113,8 @@ func (a *AgyAdapter) EnsureIsolatedGeminiDir() (string, error) {
 
 	targetAuthDir := filepath.Join(realGemini, "antigravity-cli")
 	linkPath := filepath.Join(isoDir, "antigravity-cli")
-	if fi, err := os.Lstat(linkPath); err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
-			if dest, rErr := os.Readlink(linkPath); rErr == nil && dest == targetAuthDir {
-				return isoDir, nil
-			}
-		}
-		_ = os.RemoveAll(linkPath)
-	}
-	if err := os.Symlink(targetAuthDir, linkPath); err != nil {
-		return "", fmt.Errorf("symlink %s -> %s: %w", linkPath, targetAuthDir, err)
+	if err := linkOrSyncAgyAuthDir(targetAuthDir, linkPath); err != nil {
+		return "", err
 	}
 	return isoDir, nil
 }
@@ -385,6 +378,7 @@ func (a *AgyAdapter) StartSession(ctx context.Context, cfg SessionConfig) (Agent
 		closeCtrlPipe()
 		return nil, fmt.Errorf("start agy acp: %w", err)
 	}
+	registerStartedProcess(cmd)
 	_ = stdoutWrite.Close() // child owns write end; readLoop owns stdoutRead until EOF
 	if ctrlRead != nil {
 		_ = ctrlRead.Close() // child owns read end; parent holds ctrlWrite until Close()
@@ -405,6 +399,7 @@ func (a *AgyAdapter) StartSession(ctx context.Context, cfg SessionConfig) (Agent
 
 	go func() {
 		_ = cmd.Wait()
+		releaseStartedProcess(cmd)
 		close(sess.waitDone)
 	}()
 	go func() {

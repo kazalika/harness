@@ -51,6 +51,10 @@ func (rt *runRuntime) prepareAgentSession(ctx context.Context, ag *agentRuntime)
 		ag.session = nil
 	}
 
+	if staleSess != nil {
+		rt.closingProcs++
+	}
+	slot := ag.currentSlot
 	prevBackend := ag.lastBackend
 	savedSID := ag.providerSessionID
 	role, member := ag.resolved, ag.member
@@ -66,14 +70,11 @@ func (rt *runRuntime) prepareAgentSession(ctx context.Context, ag *agentRuntime)
 	}
 
 	if staleSess != nil {
-		_ = staleSess.Close()
+		_ = rt.closeDetached(staleSess)
 		if resetReason != "" {
 			_, _ = rt.engine.store.AppendRunEvent(rt.runID, "session_reset", ag.id, map[string]string{"reason": resetReason})
 		}
 	}
-
-	// Enforce Idle Session Hibernation (`max_active_processes`) BEFORE spawning a new CLI process!
-	rt.hibernateExcessIdleSessions(ag.id, 1)
 
 	ad, ok := rt.engine.GetAdapter(role.Backend)
 	if !ok {
@@ -111,6 +112,7 @@ func (rt *runRuntime) prepareAgentSession(ctx context.Context, ag *agentRuntime)
 		WorkspaceAccess: role.WorkspaceAccess,
 		AllowedPeers:    topology.allowedPeers(ag.id),
 		CanComplete:     member.CanComplete,
+		CanSpawn:        member.CanSpawn,
 		AllowWorktree:   ag.allowWorktree,
 		HasHarnessMeta:  hasMeta,
 		StagedSkills:    staged,
@@ -175,10 +177,13 @@ func (rt *runRuntime) prepareAgentSession(ctx context.Context, ag *agentRuntime)
 				var stale adapter.AgentSession
 				if ag.currentObs == obs {
 					stale, ag.session = ag.session, nil
+					if stale != nil {
+						rt.closingProcs++
+					}
 				}
 				rt.mu.Unlock()
 				if stale != nil {
-					if closeErr := stale.Close(); closeErr != nil {
+					if closeErr := rt.closeDetached(stale); closeErr != nil {
 						log.Printf("close session after permission failure: %v", closeErr)
 					}
 				}
@@ -197,6 +202,18 @@ func (rt *runRuntime) prepareAgentSession(ctx context.Context, ag *agentRuntime)
 		},
 	}
 
+	if err := rt.reserveProcess(ctx, ag.id, slot); err != nil {
+		return nil, "", err
+	}
+	reserved := true
+	defer func() {
+		if reserved {
+			rt.mu.Lock()
+			rt.startingProcs--
+			rt.signalProcessesLocked()
+			rt.mu.Unlock()
+		}
+	}()
 	sess, err := ad.StartSession(ctx, sessCfg)
 	if err != nil {
 		return nil, "", err
@@ -210,7 +227,10 @@ func (rt *runRuntime) prepareAgentSession(ctx context.Context, ag *agentRuntime)
 		}
 		return nil, "", errStaleSession
 	}
+	rt.startingProcs--
+	reserved = false
 	ag.session = sess
+	rt.signalProcessesLocked()
 	ag.lastBackend = ag.resolved.Backend
 	if sid := sess.ProviderSessionID(); sid != "" {
 		ag.providerSessionID = sid
@@ -236,41 +256,83 @@ func (ag *agentRuntime) detachSessionLocked() adapter.AgentSession {
 	return sess
 }
 
-func (rt *runRuntime) hibernateExcessIdleSessions(excludeAgentID string, incoming int) {
-	maxProcs := rt.budgets.MaxActiveProcesses
-	if maxProcs <= 0 {
-		return
+func (rt *runRuntime) signalProcessesLocked() {
+	if rt.procChanged != nil {
+		close(rt.procChanged)
+		rt.procChanged = nil
 	}
+}
 
+// A detached process still occupies a slot until Close returns.
+func (rt *runRuntime) closeDetached(sess adapter.AgentSession) error {
+	err := sess.Close()
+	rt.mu.Lock()
+	rt.closingProcs--
+	rt.signalProcessesLocked()
+	rt.mu.Unlock()
+	return err
+}
+
+// Reserve under the same lock that installs live sessions. If all sessions
+// are busy, release the turn slot so a permission or question continuation
+// can reacquire it, finish and make an idle session available.
+func (rt *runRuntime) reserveProcess(ctx context.Context, id string, slot *turnSlot) error {
+	released := false
 	for {
 		rt.mu.Lock()
-		liveCount := 0
+		if ctx.Err() != nil || !rt.canDispatchLocked(id) {
+			rt.mu.Unlock()
+			return errStaleSession
+		}
+		live := rt.startingProcs + rt.closingProcs
 		var victim *agentRuntime
 		for _, ag := range rt.agents {
-			if ag.session != nil {
-				liveCount++
-				if ag.id != excludeAgentID && !ag.inTurn {
-					if victim == nil || ag.lastIdleAt.Before(victim.lastIdleAt) {
-						victim = ag
-					}
-				}
+			if ag.session == nil {
+				continue
+			}
+			live++
+			if ag.id != id && !ag.inTurn && (victim == nil || ag.lastIdleAt.Before(victim.lastIdleAt)) {
+				victim = ag
 			}
 		}
-		if liveCount+incoming <= maxProcs || victim == nil {
+		if cap := rt.budgets.MaxActiveProcesses; cap <= 0 || live < cap {
+			rt.startingProcs++
 			rt.mu.Unlock()
-			return
+			if released {
+				if err := slot.acquire(ctx); err != nil {
+					rt.mu.Lock()
+					rt.startingProcs--
+					rt.signalProcessesLocked()
+					rt.mu.Unlock()
+					return err
+				}
+			}
+			return nil
 		}
-		victimSess := victim.detachSessionLocked()
-		victim.status = store.AgentStatusHibernated
-		victimID := victim.id
-		finalSID := victim.providerSessionID
+		if victim != nil {
+			sess := victim.detachSessionLocked()
+			rt.closingProcs++
+			victim.status = store.AgentStatusHibernated
+			sid := victim.providerSessionID
+			rt.mu.Unlock()
+			_ = rt.closeDetached(sess)
+			rt.syncAgentToStore(victim)
+			_, _ = rt.engine.store.AppendRunEvent(rt.runID, "agent_hibernated", victim.id, map[string]string{"provider_session_id": sid, "reason": "max_active_processes"})
+			continue
+		}
+		if rt.procChanged == nil {
+			rt.procChanged = make(chan struct{})
+		}
+		changed := rt.procChanged
 		rt.mu.Unlock()
-
-		_ = victimSess.Close()
-		rt.syncAgentToStore(victim)
-		_, _ = rt.engine.store.AppendRunEvent(rt.runID, "agent_hibernated", victimID, map[string]string{
-			"provider_session_id": finalSID,
-			"reason":              "max_active_processes",
-		})
+		if slot != nil && !released {
+			slot.release()
+			released = true
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		}
 	}
 }

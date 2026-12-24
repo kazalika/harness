@@ -40,6 +40,17 @@ def seed(home):
             for _ in range(38):
                 add("text_delta", text="answer ")
             add("turn_completed", text=f"Answer {turn}", usage={"total_tokens": 50})
+    # Keep enough visible cards and an agent0 tool disclosure inside the default
+    # 500-event tail window so jump-to-bottom and per-agent log checks stay valid.
+    for i in range(14):
+        agent = AGENTS[i % len(AGENTS)]
+        add("message_queued", message_id=f"sync_{i}", to=AGENTS[(i + 1) % len(AGENTS)],
+            summary=f"Checkpoint {i}: verified layout and stream order.", **{"from": agent})
+    agent = AGENTS[0]
+    add("turn_started")
+    add("tool_call", tool_call_id="read_tail", tool_name="read")
+    add("tool_call_update", tool_call_id="read_tail", tool_status="completed")
+    add("turn_completed", text="Tail checkpoint ready", usage={"total_tokens": 25})
     add("agent_asked_user", question="Ready?")
     stamp_run(record, events)
     write_json(folder / "run.json", record)

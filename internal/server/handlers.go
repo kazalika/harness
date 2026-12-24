@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -63,7 +64,7 @@ func mapStoreError(err error) int {
 		return http.StatusNotFound
 	case errors.Is(err, store.ErrInvalidID), errors.Is(err, store.ErrInvalidArtifact):
 		return http.StatusBadRequest
-	case errors.Is(err, store.ErrRevisionConflict):
+	case errors.Is(err, store.ErrRevisionConflict), errors.Is(err, engine.ErrMembershipConflict):
 		return http.StatusConflict
 	default:
 		return http.StatusBadRequest
@@ -871,8 +872,7 @@ func compactEvents(events []store.Event) ([]store.Event, int64) {
 // RunDetailResponse includes the board and a cursor for resuming the live stream.
 type RunDetailResponse struct {
 	store.RunRecord
-	Events    []store.Event        `json:"events"`
-	LastSeq   int64                `json:"last_seq"`
+	store.JournalPage
 	Artifacts []store.ArtifactMeta `json:"artifacts"`
 }
 
@@ -925,17 +925,57 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, runRec)
 }
 
+type EventsPageResponse struct {
+	Events    []store.Event `json:"events"`
+	OldestSeq int64         `json:"oldest_seq"`
+	NewestSeq int64         `json:"newest_seq"`
+	LastSeq   int64         `json:"last_seq"`
+	HasMore   bool          `json:"has_more"`
+}
+
+func historyParam(r *http.Request, name string, fallback int64) (int64, error) {
+	q := r.URL.Query()
+	if !q.Has(name) {
+		return fallback, nil
+	}
+	n, err := strconv.ParseInt(q.Get(name), 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid %s", name)
+	}
+	return n, nil
+}
+
+func (s *Server) handleRunEventsPage(w http.ResponseWriter, r *http.Request) {
+	before, err := historyParam(r, "before_seq", 0)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	limit, err := historyParam(r, "limit", 300)
+	if err != nil || limit == 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid limit")
+		return
+	}
+	_, p, err := s.eng.Store().RunPageSnapshot(r.PathValue("id"), before, int(min(limit, 2000)))
+	if err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	events, _ := compactEvents(p.Events)
+	writeJSON(w, http.StatusOK, EventsPageResponse{Events: events, OldestSeq: p.OldestSeq, NewestSeq: p.NewestSeq, LastSeq: p.LastSeq, HasMore: p.HasMore})
+}
+
 func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("id")
-	var rec *store.RunRecord
-	var events []store.Event
-	var err error
-	if r.URL.Query().Get("events") == "0" {
-		// Status refreshes already have a live subscription.
-		rec, err = s.eng.Store().GetRun(runID)
-	} else {
-		rec, events, err = s.eng.Store().RunSnapshot(runID)
+	limit, err := historyParam(r, "tail_limit", 500)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
 	}
+	if r.URL.Query().Get("events") == "0" {
+		limit = -1
+	}
+	rec, page, err := s.eng.Store().RunPageSnapshot(runID, 0, int(min(limit, 5000)))
 	if err != nil {
 		writeJSONError(w, mapStoreError(err), err.Error())
 		return
@@ -944,13 +984,8 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	if err != nil || artifacts == nil {
 		artifacts = []store.ArtifactMeta{}
 	}
-	events, lastSeq := compactEvents(events)
-	writeJSON(w, http.StatusOK, RunDetailResponse{
-		Events:    events,
-		LastSeq:   lastSeq,
-		RunRecord: *rec,
-		Artifacts: artifacts,
-	})
+	page.Events, _ = compactEvents(page.Events)
+	writeJSON(w, http.StatusOK, RunDetailResponse{JournalPage: page, RunRecord: *rec, Artifacts: artifacts})
 }
 
 func (s *Server) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
@@ -1086,6 +1121,39 @@ func (s *Server) handleSetRunAutonomy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rec)
 }
 
+func (s *Server) handleAddRunMember(w http.ResponseWriter, r *http.Request) {
+	var req engine.AddRunMemberParams
+	if err := decodeJSONBody(w, r, &req, false); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rec, err := s.eng.AddRunMember(r.Context(), r.PathValue("id"), req)
+	if err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, rec)
+}
+
+func (s *Server) handleRemoveRunMember(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if err := decodeJSONBody(w, r, &req, true); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Reason == "" {
+		req.Reason = r.URL.Query().Get("reason")
+	}
+	rec, err := s.eng.RemoveRunMember(r.Context(), r.PathValue("id"), r.PathValue("agentID"), req.Reason)
+	if err != nil {
+		writeJSONError(w, mapStoreError(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
 func (s *Server) handleUpdateRunMember(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("id")
 	agentID := r.PathValue("agentID")
@@ -1116,15 +1184,13 @@ func (s *Server) handleResolveRunPermission(w http.ResponseWriter, r *http.Reque
 
 	agentID := strings.TrimSpace(req.AgentID)
 	if agentID == "" {
-		// Auto-resolve agent_id from run events if caller omitted it.
-		if events, err := s.eng.Store().ReadRunEvents(runID, 0); err == nil {
-			for i := len(events) - 1; i >= 0; i-- {
-				if events[i].Type == "permission_requested" {
-					var perm adapter.PermissionRequest
-					if json.Unmarshal(events[i].Payload, &perm) == nil && perm.RequestID == reqID {
-						agentID = events[i].AgentID
-						break
-					}
+		// An open request may predate the visible window by many segments.
+		if page, err := s.eng.Store().ReadRunEventsPage(runID, 0, -1); err == nil {
+			for i := len(page.PendingPermissions) - 1; i >= 0; i-- {
+				p := page.PendingPermissions[i]
+				if p.RequestID == reqID {
+					agentID = p.AgentID
+					break
 				}
 			}
 		}

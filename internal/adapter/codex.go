@@ -553,10 +553,12 @@ func (c *CodexAdapter) QueryQuota(ctx context.Context) (*QuotaSnapshot, error) {
 		_ = stdout.Close()
 		return nil, err
 	}
+	registerStartedProcess(cmd)
 	defer func() {
 		_ = stdin.Close()
 		_ = killProcessGroup(cmd)
 		_ = cmd.Wait()
+		releaseStartedProcess(cmd)
 	}()
 
 	writeMsg := func(payload string) error {
@@ -864,6 +866,7 @@ func (s *codexSession) PromptTurn(ctx context.Context, prompt string, handler St
 		_ = stdoutPipe.Close()
 		return TurnResult{}, fmt.Errorf("start codex exec: %w", err)
 	}
+	registerStartedProcess(cmd)
 
 	proc := &activeCodexProc{
 		cmd:      cmd,
@@ -910,6 +913,7 @@ func (s *codexSession) PromptTurn(ctx context.Context, prompt string, handler St
 
 	// Per Go os/exec.StdoutPipe contract, cmd.Wait() MUST be called strictly after all reads from stdoutPipe finish.
 	waitErr := cmd.Wait()
+	releaseStartedProcess(cmd)
 	close(proc.waitDone)
 
 	finalSID := s.ProviderSessionID()
