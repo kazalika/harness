@@ -35,9 +35,10 @@ type Options struct {
 }
 
 type quotaCacheState struct {
-	fetchedAt time.Time
-	quotas    map[string]*adapter.QuotaSnapshot
-	primary   *adapter.QuotaSnapshot
+	fetchedAt   time.Time
+	QuotaErrors map[string]string                 `json:"quota_errors,omitempty"`
+	Quotas      map[string]*adapter.QuotaSnapshot `json:"quotas,omitempty"`
+	Quota       *adapter.QuotaSnapshot            `json:"quota,omitempty"`
 }
 
 // Server serves the unified loopback REST API, SSE streams, embedded Web UI, and /mcp coordination bus.
@@ -365,6 +366,7 @@ func (s *Server) buildRoutes() http.Handler {
 	// 4. Embedded static assets & SPA root.
 	fileServer := http.FileServer(http.FS(s.staticFS))
 	rootMux.Handle("/static/", http.StripPrefix("/static/", s.withStaticHeaders(fileServer)))
+	rootMux.Handle("GET /favicon.ico", http.RedirectHandler("/static/favicon.svg", http.StatusFound))
 	rootMux.HandleFunc("GET /{$}", s.handleUIRoot)
 
 	return rootMux

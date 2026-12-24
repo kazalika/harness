@@ -836,9 +836,34 @@ def run_demo_audit(harness_bin: Path, out_dir: Path, wait_ms: int = 500, keep_te
                 resize("peek")
                 page.click("[data-action=close-peek]")
                 page.click(".quotas")
-                with page.expect_response("**/api/system/status?refresh=1"):
-                    page.click("#btn-refresh-quota")
+                refresh = page.get_by_role("button", name="Обновить квоты")
+                assert refresh.inner_text().strip() == "↻" and refresh.get_attribute("title")
+                assert refresh.evaluate("""b => {
+                    const r = b.getBoundingClientRect(), s = b.firstElementChild.getBoundingClientRect();
+                    return b.offsetWidth === b.offsetHeight && b.offsetWidth >= 26 &&
+                        Math.abs(r.x+r.width/2-s.x-s.width/2)<0.5 && Math.abs(r.y+r.height/2-s.y-s.height/2)<0.5;
+                }""")
+                url = "**/api/system/status?quotas=1&refresh=1"
+                quotas = {
+                    "agy": {"groups": [{"name": "Gemini", "buckets": [{"window": "5h", "remaining_pct": 100}]}]},
+                    "codex": {"groups": [{"description": "Plan: prolite", "buckets": [{"window": "weekly", "remaining_pct": 79}]}]},
+                }
+                page.route(url, lambda route: route.fulfill(json={"quotas": quotas}), times=1)
+                refresh.click()
                 page.wait_for_selector("text=✓ Обновлено")
+                assert page.locator("#pop .bucket").count() == 2
+                assert page.locator("#pop .quota-idle").all_inner_texts() == ["не начато", "Нет данных", "—"]
+                codex = page.locator("#pop section").filter(has_text="prolite")
+                assert "79%" in codex.inner_text() and "5ч" not in codex.inner_text()
+                page.route(url, lambda route: route.fulfill(json={"quotas": {}, "quota_errors": {"codex": "timeout"}}), times=1)
+                refresh.click()
+                page.wait_for_selector("#quota-status.warn")
+                assert "codex" in page.inner_text("#quota-status") and "79%" in codex.inner_text()
+                daily = {"groups": [{"buckets": [{"window": "24h", "remaining_pct": 23}]}]}
+                page.route(url, lambda route: route.fulfill(json={"quotas": {"codex": daily}}), times=1)
+                refresh.click()
+                page.wait_for_selector("text=✓ Обновлено")
+                assert "23%" in page.inner_text(".quotas") and "24h" in page.inner_text("#pop")
                 page.keyboard.press("Escape")
                 assert not page.locator("select").count()
 
@@ -915,6 +940,35 @@ def run_demo_audit(harness_bin: Path, out_dir: Path, wait_ms: int = 500, keep_te
                 assert "go_test" in page.text_content(".plane")
                 page.click('[data-action=room-metrics]')
                 assert "180 (90%)" in page.inner_text('.role-metrics')
+                # Mixed old/new ACP, cached writes, interrupted streams and Codex.
+                assert page.evaluate("""async () => {
+                    const {roleMetrics, chatUsage} = await import('/static/views/metrics.js');
+                    const old = {input_tokens:10,cached_read_tokens:85,cached_write_tokens:5,output_tokens:5,total_tokens:105};
+                    const current = {...old,input_tokens:100};
+                    const codex = {input_tokens:100,cached_read_tokens:30,output_tokens:5,total_tokens:105};
+                    const event = (type,usage,agent_id='gem') => ({type,agent_id,payload:{usage}});
+                    const events = [event('turn_completed',codex,'cdx'),event('turn_completed',old),
+                        event('turn_started'),event('usage_update',old),event('usage_update',current),
+                        event('tool_call'),event('turn_cancelled_or_failed',current),event('turn_started'),
+                        event('tool_call'),event('usage_update',current),event('run_completed')];
+                    const mixed = {input_tokens:210,cached_read_tokens:255,cached_write_tokens:15,
+                                   output_tokens:15,total_tokens:315,turns_completed:1};
+                    const run = {agents:{cdx:codex,gem:mixed},metrics:{total_tokens:420,total_turns:2}};
+                    const root = document.createElement('div');
+                    const cells = row => [...root.querySelector(row).cells].slice(2,6).map(c=>c.textContent).join('|');
+                    const open = [event('turn_started'),event('tool_call'),event('usage_update',old)];
+                    for (const end of [[],[event('turn_cancelled_or_failed')],[event('run_failed')],
+                                       [event('run_stopped')],[event('run_paused'),event('turn_started')],
+                                       [event('run_completed'),event('turn_cancelled_or_failed',current)]]) {
+                        root.innerHTML = roleMetrics({agents:{gem:{}}},open.concat(end));
+                        if (cells('tfoot tr') !== '0|1|10|90 (90%)') return false;
+                    }
+                    root.innerHTML = roleMetrics(run,events);
+                    return cells('tbody tr:last-child') === '2|2|30|270 (90%)' &&
+                           cells('tfoot tr') === '3|2|100|300 (75%)' &&
+                           chatUsage([event('assistant_message',old),event('usage_update',current),
+                             event('turn_failed',current)]).includes('Новые вх. 20 · Кэш 180 (90%)');
+                }""")
                 page.click('[data-action=room-metrics]')
                 for mode in ("workspace-auto", "supervised", "full-auto"):
                     assert page.locator(f".agent-card [data-access='{mode}']").count() > 0

@@ -216,6 +216,7 @@ function buildChatBlocks(events,curTurn = null) {
       }
       case 'turn_failed': {
         const t = ensureTurn(ev.timestamp);
+        t.usage = p.usage || t.usage;
         t.error = p.error || 'Ход отменён или завершился с ошибкой';
         t.completed = true;
         curTurn = null;
@@ -406,18 +407,20 @@ function renderChatBlock(b, chat) {
     return `
       <div class="msg-card curator-run-card ${tone}" data-spawned-run="${escapeHTML(b.runId)}">
         <div class="mini-sheet" data-action="jump-run" data-id="${escapeHTML(b.runId)}">${teamSheet(state.catalog.teams.find(t=>t.id===(liveRun?.team_id || b.teamId)),liveRun || {id:b.runId,status},state.traffic.get(b.runId),null,true)}</div>
-        <div class="curator-run-top">
-          <div class="curator-run-head">
-            ${indicator(status)}
-            <strong class="curator-run-team">${escapeHTML(teamTitle)}</strong>
-            <span class="curator-run-status">${escapeHTML(statusLabel(status))}</span>
+        <div class="curator-run-body">
+          <div class="curator-run-top">
+            <div class="curator-run-head">
+              ${indicator(status)}
+              <strong class="curator-run-team" title="${escapeHTML(teamTitle)}">${escapeHTML(teamTitle)}</strong>
+              <span class="curator-run-status">${escapeHTML(statusLabel(status))}</span>
+            </div>
           </div>
-          <button type="button" class="btn btn-sm curator-jump-btn" data-action="jump-run" data-id="${escapeHTML(b.runId)}">Открыть запуск →</button>
-        </div>
-        ${goalText ? `<div class="curator-run-goal">${escapeHTML(goalText)}</div>` : ''}
-        <div class="curator-run-meta">
-          <code title="${escapeHTML(b.runId)}">${liveRun?sessionCode("runs",liveRun.id):escapeHTML(b.teamId)}</code>
-          ${stats.map((s) => `<span>${escapeHTML(s)}</span>`).join('')}
+          ${goalText ? `<div class="curator-run-goal">${escapeHTML(goalText)}</div>` : ''}
+          <div class="curator-run-meta">
+            <code title="${escapeHTML(b.runId)}">${liveRun?sessionCode("runs",liveRun.id):escapeHTML(b.teamId)}</code>
+            ${stats.map((s) => `<span>${escapeHTML(s)}</span>`).join('')}
+            <button type="button" class="btn btn-sm curator-jump-btn" data-action="jump-run" data-id="${escapeHTML(b.runId)}">Открыть запуск →</button>
+          </div>
         </div>
       </div>
     `;
@@ -462,7 +465,7 @@ function renderChatBlock(b, chat) {
           <div class="curator-update-copy">
             <div class="curator-update-title">
               <strong>${escapeHTML(headline)}</strong>
-              ${teamTitle ? `<span class="curator-update-team">· ${escapeHTML(teamTitle)}</span>` : ''}
+              ${teamTitle ? `<span class="curator-update-team" title="${escapeHTML(teamTitle)}">· ${escapeHTML(teamTitle)}</span>` : ''}
             </div>
             ${detail ? `<div class="curator-update-detail">${renderMarkdown(detail)}</div>` : ''}
             ${b.recommendedArtifacts.map(name=>`<button class="artifact-chip" data-action="chat-artifact" data-id="${escapeHTML(b.runId)}" data-name="${escapeHTML(name)}">§ ${escapeHTML(name)}</button>`).join('')}

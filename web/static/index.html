@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Harness — Мультиагентная платформа</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <script src="/static/theme.js"></script>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
@@ -42,8 +43,16 @@
     </div>
     <aside id="appearance" hidden></aside>
     <section id="pop" class="quota-panel" role="dialog" aria-label="Квоты подписок" hidden>
-      <div class="row"><strong>Квоты подписок</strong><button id="btn-refresh-quota" data-action="refresh-quota"><span>↻</span> Обновить</button></div>
-      <output id="quota-status" aria-live="polite"></output>
+      <div class="row"><strong>Квоты подписок</strong><button id="btn-refresh-quota" data-action="refresh-quota" aria-label="Обновить квоты" title="Обновить квоты"><span>↻</span></button></div>
+      <output id="quota-status" aria-live="polite">В этой сессии ещё не обновлялись</output>
+      <div class="row quota-auto">
+        <span>Автообновление</span>
+        <div class="switch" role="group" aria-label="Автообновление квот">
+          <button data-action="quota-auto" data-minutes="0" aria-pressed="true">Выкл</button>
+          <button data-action="quota-auto" data-minutes="5" aria-pressed="false">5 мин</button>
+          <button data-action="quota-auto" data-minutes="15" aria-pressed="false">15 мин</button>
+        </div>
+      </div>
       <div id="quota-buckets"></div>
     </section>
   </div>

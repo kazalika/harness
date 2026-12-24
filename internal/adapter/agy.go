@@ -256,7 +256,7 @@ func ParseAgyUsageJSON(raw []byte) (*QuotaSnapshot, error) {
 		return nil, fmt.Errorf("decode agy usage json: %w", err)
 	}
 
-	if parsed.Status != "SUCCESS" {
+	if !strings.EqualFold(parsed.Status, "SUCCESS") {
 		return nil, fmt.Errorf("agy usage did not succeed")
 	}
 	snap := &QuotaSnapshot{
@@ -280,7 +280,7 @@ func ParseAgyUsageJSON(raw []byte) (*QuotaSnapshot, error) {
 				RemainingPct:      b.RemainingFraction * 100.0,
 			}
 			if strings.TrimSpace(b.ResetTime) != "" {
-				if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(b.ResetTime)); err == nil {
+				if ts, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(b.ResetTime)); err == nil {
 					utc := ts.UTC()
 					qb.ResetTime = &utc
 				}
@@ -923,16 +923,36 @@ func (s *agySession) SetModel(ctx context.Context, model, effort string) error {
 	return nil
 }
 
+type acpUsage struct {
+	InputTokens       int64 `json:"inputTokens"`
+	OutputTokens      int64 `json:"outputTokens"`
+	CachedReadTokens  int64 `json:"cachedReadTokens"`
+	CachedWriteTokens int64 `json:"cachedWriteTokens"`
+	ThoughtTokens     int64 `json:"thoughtTokens"`
+	TotalTokens       int64 `json:"totalTokens"`
+}
+
+func (u acpUsage) normalized() *TokenUsage {
+	// ACP normally reports fresh input. Some versions already include the cache.
+	input := u.InputTokens
+	cached := u.CachedReadTokens + u.CachedWriteTokens
+	inclusive := input >= cached && u.TotalTokens > 0 &&
+		(input+u.OutputTokens == u.TotalTokens || input+u.OutputTokens+u.ThoughtTokens == u.TotalTokens)
+	if !inclusive {
+		input += cached
+	}
+	// Some ACP responses count thoughts separately in the reported total.
+	output := max(u.OutputTokens, u.TotalTokens-input)
+	return &TokenUsage{
+		InputTokens: input, OutputTokens: output,
+		CachedReadTokens: u.CachedReadTokens, CachedWriteTokens: u.CachedWriteTokens,
+		ThoughtTokens: u.ThoughtTokens, TotalTokens: input + output,
+	}
+}
+
 type acpPromptResponse struct {
-	StopReason string `json:"stopReason"`
-	Usage      *struct {
-		InputTokens       int64 `json:"inputTokens"`
-		OutputTokens      int64 `json:"outputTokens"`
-		CachedReadTokens  int64 `json:"cachedReadTokens"`
-		CachedWriteTokens int64 `json:"cachedWriteTokens"`
-		ThoughtTokens     int64 `json:"thoughtTokens"`
-		TotalTokens       int64 `json:"totalTokens"`
-	} `json:"usage,omitempty"`
+	StopReason string    `json:"stopReason"`
+	Usage      *acpUsage `json:"usage,omitempty"`
 }
 
 // PromptTurn executes a turn via `session/prompt`, streaming updates and intercepting permissions.
@@ -970,6 +990,13 @@ func (s *agySession) PromptTurn(ctx context.Context, prompt string, handler Stre
 
 	var resp acpPromptResponse
 	callErr := s.callRPC(ctx, "session/prompt", params, &resp)
+	if errors.Is(callErr, context.Canceled) || errors.Is(callErr, context.DeadlineExceeded) {
+		// Only an external caller can wait for activeTurn to clear. This
+		// goroutine owns it until the deferred cleanup above.
+		if err := s.notifyRPC("session/cancel", map[string]string{"sessionId": sid}); err != nil {
+			callErr = errors.Join(callErr, err)
+		}
+	}
 
 	s.turnMu.Lock()
 	toolCalls := ts.toolCallsCount
@@ -978,14 +1005,7 @@ func (s *agySession) PromptTurn(ctx context.Context, prompt string, handler Stre
 	s.turnMu.Unlock()
 
 	if resp.Usage != nil {
-		usage = &TokenUsage{
-			InputTokens:       resp.Usage.InputTokens,
-			OutputTokens:      resp.Usage.OutputTokens,
-			CachedReadTokens:  resp.Usage.CachedReadTokens,
-			CachedWriteTokens: resp.Usage.CachedWriteTokens,
-			ThoughtTokens:     resp.Usage.ThoughtTokens,
-			TotalTokens:       resp.Usage.TotalTokens,
-		}
+		usage = resp.Usage.normalized()
 	}
 
 	res := TurnResult{
@@ -998,9 +1018,6 @@ func (s *agySession) PromptTurn(ctx context.Context, prompt string, handler Stre
 	}
 
 	if callErr != nil {
-		if errors.Is(callErr, context.Canceled) || errors.Is(callErr, context.DeadlineExceeded) {
-			_ = s.CancelTurn(context.Background())
-		}
 		return res, callErr
 	}
 
@@ -1030,14 +1047,7 @@ type acpSessionUpdateParams struct {
 		Size          int64           `json:"size,omitempty"`
 		Meta          *struct {
 			Antigravity *struct {
-				TurnUsage *struct {
-					InputTokens       int64 `json:"inputTokens"`
-					OutputTokens      int64 `json:"outputTokens"`
-					CachedReadTokens  int64 `json:"cachedReadTokens"`
-					CachedWriteTokens int64 `json:"cachedWriteTokens"`
-					ThoughtTokens     int64 `json:"thoughtTokens"`
-					TotalTokens       int64 `json:"totalTokens"`
-				} `json:"turnUsage,omitempty"`
+				TurnUsage *acpUsage `json:"turnUsage,omitempty"`
 			} `json:"antigravity,omitempty"`
 		} `json:"_meta,omitempty"`
 	} `json:"update"`
@@ -1154,15 +1164,7 @@ func (s *agySession) handleSessionUpdate(rawParams json.RawMessage) {
 	case "usage_update":
 		var u *TokenUsage
 		if p.Update.Meta != nil && p.Update.Meta.Antigravity != nil && p.Update.Meta.Antigravity.TurnUsage != nil {
-			tu := p.Update.Meta.Antigravity.TurnUsage
-			u = &TokenUsage{
-				InputTokens:       tu.InputTokens,
-				OutputTokens:      tu.OutputTokens,
-				CachedReadTokens:  tu.CachedReadTokens,
-				CachedWriteTokens: tu.CachedWriteTokens,
-				ThoughtTokens:     tu.ThoughtTokens,
-				TotalTokens:       tu.TotalTokens,
-			}
+			u = p.Update.Meta.Antigravity.TurnUsage.normalized()
 			ts.lastUsage = u
 		}
 		ev = &StreamEvent{

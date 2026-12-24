@@ -23,7 +23,9 @@ import {closePeek} from './views/peek.js';
 
 const quotaButton = document.querySelector('#btn-refresh-quota');
 const quotaStatus = document.querySelector('#quota-status');
-let quotaReset;
+let quotaTimer;
+let quotaMinutes = 0;
+let lastQuotaAttempt = null;
 state.traffic=new Map();
 let globalES = null;
 let chatES = null;
@@ -54,12 +56,14 @@ async function init() {
   });
 
   await Promise.all([
-    loadSystemStatus(false),
+    loadSystemStatus(),
     loadCatalog(),
     loadChatsList(),
     loadRunsList(),
   ]);
 
+  setQuotaInterval(stored('quota.auto'));
+  document.addEventListener('visibilitychange', scheduleQuota);
   syncUpgrade(state.system);
   const view = previousView();
   if (view?.tab === 'library') {
@@ -88,27 +92,58 @@ async function init() {
   setInterval(tickRunTimer, 1000);
 }
 
-async function loadSystemStatus(refresh = false) {
+function quotaWarning(system) {
+  return Object.keys(system.quota_errors || {}).map(name =>
+    system.quotas?.[name] ? `Прошлый срез для ${name}` : `Нет данных для ${name}`
+  ).join(' · ');
+}
+
+async function loadSystemStatus() {
   try {
-    state.system = await api(`/api/system/status${refresh ? '?refresh=1' : ''}`);
+    state.system = await api('/api/system/status');
+    const warning = quotaWarning(state.system);
+    if (warning) {
+      quotaStatus.classList.add('warn');
+      quotaStatus.textContent = warning;
+    }
     renderTopbar();
   } catch (err) {
-    if (refresh) throw err;
     toast(`Ошибка статуса: ${err.message}`);
   }
 }
 
-async function refreshQuota() {
+function setQuotaInterval(value) {
+  quotaMinutes = ['5', '15'].includes(value) ? Number(value) : 0;
+  for (const button of document.querySelectorAll('[data-action="quota-auto"]')) {
+    button.setAttribute('aria-pressed', Number(button.dataset.minutes) === quotaMinutes);
+  }
+  document.querySelector('.quotas').title = 'Квоты подписок' +
+    (quotaMinutes ? ` · Автообновление каждые ${quotaMinutes} мин` : '');
+  scheduleQuota();
+}
+
+function scheduleQuota() {
+  clearTimeout(quotaTimer);
+  if (!quotaMinutes || document.visibilityState !== 'visible' || quotaButton.disabled) return;
+  const delay = lastQuotaAttempt === null ? 0 : lastQuotaAttempt + quotaMinutes * 60000 - Date.now();
+  if (delay > 0) quotaTimer = setTimeout(scheduleQuota, delay);
+  else refreshQuota(true);
+}
+
+async function refreshQuota(automatic = false) {
   if (quotaButton.disabled) return;
-  clearTimeout(quotaReset);
+  clearTimeout(quotaTimer);
+  // Anchor the interval to request start, including failed attempts.
+  lastQuotaAttempt = Date.now();
   quotaButton.disabled = true;
   quotaButton.dataset.state = 'loading';
   quotaButton.title = 'Обновление лимитов подписок';
+  quotaStatus.classList.remove('warn');
   quotaStatus.textContent = 'Обновляем…';
 
   const started = performance.now();
   const duration = 640;
-  const spin = matchMedia('(prefers-reduced-motion: no-preference)').matches
+  const spin = !automatic && matchMedia('(prefers-reduced-motion: no-preference)').matches
     ? quotaButton.firstElementChild.animate(
         [{ transform: 'rotate(0deg)' }, { transform: 'rotate(360deg)' }],
         { duration, iterations: Infinity })
@@ -116,7 +151,13 @@ async function refreshQuota() {
 
   let error = null;
   try {
-    await loadSystemStatus(true);
+    const data = await api('/api/system/status?quotas=1&refresh=1');
+    const quotas = {...state.system?.quotas, ...data.quotas};
+    state.system = {...state.system, quota: data.quota ?? state.system?.quota, quotas, quota_errors: data.quota_errors};
+    renderQuotas(state.system);
+    const warning = quotaWarning(state.system);
+    if (warning) error = new Error(warning);
+    else if (!Object.keys(quotas).length) error = new Error('Нет данных о квотах');
   } catch (err) {
     error = err;
   }
@@ -126,7 +167,7 @@ async function refreshQuota() {
     const turns = Math.max(1, Math.ceil(spin.currentTime / duration));
     spin.effect.updateTiming({ iterations: turns });
     await spin.finished.catch(() => {}); // Cancellation also releases the button.
-  } else {
+  } else if (!automatic) {
     const remaining = 400 - (performance.now() - started);
     if (remaining > 0) await new Promise(resolve => setTimeout(resolve, remaining));
   }
@@ -134,13 +175,10 @@ async function refreshQuota() {
   quotaButton.disabled = false;
   quotaButton.dataset.state = error ? 'error' : 'success';
 
-  quotaStatus.textContent = error ? 'Не обновлено' : '✓ Обновлено '+new Date().toTimeString().slice(0,8);
-  quotaButton.title = error ? `Ошибка обновления: ${error.message}. Повторить` : 'Обновить ещё раз';
-  quotaReset = setTimeout(() => {
-    delete quotaButton.dataset.state;
-    quotaButton.title = 'Обновить квоты';
-    quotaStatus.textContent = '';
-  }, error ? 5000 : 1800);
+  quotaStatus.classList.toggle('warn', !!error);
+  quotaStatus.textContent = error ? error.message : '✓ Обновлено '+new Date().toTimeString().slice(0,8);
+  quotaButton.title = error ? `Ошибка обновления: ${error.message}. Повторить` : 'Обновить квоты';
+  scheduleQuota();
 }
 
 async function loadCatalog() {
@@ -1159,6 +1197,10 @@ function bindDelegatedEvents() {
     const action = target.dataset.action;
 
     switch (action) {
+      case 'quota-auto':
+        setQuotaInterval(target.dataset.minutes);
+        remember('quota.auto', String(quotaMinutes));
+        break;
       case 'refresh-quota':
         await refreshQuota();
         break;

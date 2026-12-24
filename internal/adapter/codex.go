@@ -355,9 +355,9 @@ func NormalizeCodexModelAndEffort(model, effort string, cachedCatalog []ModelInf
 }
 
 type codexRateLimitWindow struct {
-	UsedPercent        int    `json:"usedPercent"`
-	WindowDurationMins *int64 `json:"windowDurationMins"`
-	ResetsAt           *int64 `json:"resetsAt"`
+	UsedPercent        float64         `json:"usedPercent"`
+	WindowDurationMins *int64          `json:"windowDurationMins"`
+	ResetsAt           json.RawMessage `json:"resetsAt"`
 }
 
 type codexRateLimitSnapshot struct {
@@ -405,7 +405,7 @@ func buildCodexQuotaBucket(prefix, fallback string, w *codexRateLimitWindow, usa
 	if used > 100 {
 		used = 100
 	}
-	remPct := float64(100 - used)
+	remPct := 100 - used
 	if usageBlocked {
 		remPct = 0
 	}
@@ -417,9 +417,20 @@ func buildCodexQuotaBucket(prefix, fallback string, w *codexRateLimitWindow, usa
 		RemainingFraction: remPct / 100.0,
 		RemainingPct:      remPct,
 	}
-	if w.ResetsAt != nil && *w.ResetsAt > 0 {
-		t := time.Unix(*w.ResetsAt, 0).UTC()
-		b.ResetTime = &t
+	var reset time.Time
+	var epoch int64
+	if json.Unmarshal(w.ResetsAt, &epoch) == nil && epoch > 0 {
+		if epoch >= 1e12 {
+			reset = time.UnixMilli(epoch)
+		} else {
+			reset = time.Unix(epoch, 0)
+		}
+	} else if err := json.Unmarshal(w.ResetsAt, &reset); err != nil {
+		return b, true // Missing or malformed reset must not hide a valid balance.
+	}
+	if !reset.IsZero() && reset.Year() <= 9999 {
+		utc := reset.UTC()
+		b.ResetTime = &utc
 	}
 	return b, true
 }
@@ -429,111 +440,99 @@ func buildCodexQuotaBucket(prefix, fallback string, w *codexRateLimitWindow, usa
 func (c *CodexAdapter) QueryQuota(ctx context.Context) (*QuotaSnapshot, error) {
 	resolvedBin, err := c.resolveBinary()
 	if err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("%w: %v", ErrBackendUnavailable, err)
 	}
-	codexHome, homeErr := c.codexDir()
-	if homeErr == nil {
-		authPath := filepath.Join(codexHome, "auth.json")
-		if info, sErr := os.Stat(authPath); sErr != nil || info.IsDir() || info.Size() <= 2 {
-			if strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) == "" && strings.TrimSpace(os.Getenv("CODEX_API_KEY")) == "" {
-				return nil, nil
-			}
+	codexHome, err := c.codexDir()
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) == "" && strings.TrimSpace(os.Getenv("CODEX_API_KEY")) == "" {
+		info, err := os.Stat(filepath.Join(codexHome, "auth.json"))
+		if err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		if err != nil || info.IsDir() || info.Size() <= 2 {
+			return nil, fmt.Errorf("%w: codex authentication not configured", ErrBackendUnavailable)
 		}
 	}
 
-	cmdCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	cmdCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-
 	cmd := exec.CommandContext(cmdCtx, resolvedBin, "app-server", "--stdio")
-	if homeErr == nil && strings.TrimSpace(c.cfg.RealCodexDir) != "" {
+	if strings.TrimSpace(c.cfg.RealCodexDir) != "" {
 		cmd.Env = mergeEnvMap(os.Environ(), map[string]string{"CODEX_HOME": codexHome})
 	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, nil
+		return nil, err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
-		return nil, nil
+		return nil, err
 	}
 	cmd.Stderr = io.Discard
-
 	if err := cmd.Start(); err != nil {
-		return nil, nil
+		return nil, err
 	}
 	defer func() {
 		_ = stdin.Close()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
+		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	}()
 
 	writeMsg := func(payload string) error {
-		_, wErr := io.WriteString(stdin, payload+"\n")
-		return wErr
+		_, err := io.WriteString(stdin, payload+"\n")
+		if err != nil && cmdCtx.Err() != nil {
+			return cmdCtx.Err()
+		}
+		return err
+	}
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	readReply := func(id int, result any) error {
+		for scanner.Scan() {
+			var env struct {
+				ID     int             `json:"id"`
+				Result json.RawMessage `json:"result"`
+				Error  json.RawMessage `json:"error"`
+			}
+			if json.Unmarshal(scanner.Bytes(), &env) != nil || env.ID != id {
+				continue
+			}
+			if len(env.Error) > 0 && string(env.Error) != "null" {
+				return fmt.Errorf("codex app-server rejected request %d", id)
+			}
+			if result != nil {
+				return json.Unmarshal(env.Result, result)
+			}
+			return nil
+		}
+		if err := cmdCtx.Err(); err != nil {
+			return err
+		}
+		if err := scanner.Err(); err != nil {
+			return err
+		}
+		return fmt.Errorf("codex app-server closed before reply %d", id)
 	}
 
 	if err := writeMsg(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"harness","version":"1.0.0"}}}`); err != nil {
-		return nil, nil
+		return nil, err
 	}
-
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-
-	type rpcEnvelope struct {
-		ID     int             `json:"id"`
-		Result json.RawMessage `json:"result"`
-		Error  json.RawMessage `json:"error"`
+	if err := readReply(1, nil); err != nil {
+		return nil, err
 	}
-
-	initOK := false
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 || line[0] != '{' {
-			continue
-		}
-		var env rpcEnvelope
-		if json.Unmarshal(line, &env) == nil && env.ID == 1 {
-			if len(env.Error) > 0 && string(env.Error) != "null" {
-				return nil, nil
-			}
-			initOK = true
-			break
-		}
-	}
-	if !initOK {
-		return nil, nil
-	}
-
 	if err := writeMsg(`{"jsonrpc":"2.0","method":"initialized","params":{}}`); err != nil {
-		return nil, nil
+		return nil, err
 	}
 	if err := writeMsg(`{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{"excludeResetCreditDetails":true}}`); err != nil {
-		return nil, nil
+		return nil, err
 	}
 
 	var parsed codexGetRateLimitsResult
-	gotLimits := false
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 || line[0] != '{' {
-			continue
-		}
-		var env rpcEnvelope
-		if json.Unmarshal(line, &env) == nil && env.ID == 2 {
-			if len(env.Error) > 0 && string(env.Error) != "null" {
-				return nil, nil
-			}
-			if json.Unmarshal(env.Result, &parsed) == nil {
-				gotLimits = true
-			}
-			break
-		}
-	}
-	if !gotLimits {
-		return nil, nil
+	if err := readReply(2, &parsed); err != nil {
+		return nil, err
 	}
 
 	usageBlocked := parsed.OrdinaryUsageAllowed != nil && !*parsed.OrdinaryUsageAllowed
@@ -588,7 +587,7 @@ func (c *CodexAdapter) QueryQuota(ctx context.Context) (*QuotaSnapshot, error) {
 		})
 	}
 	if len(groups) == 0 {
-		return nil, nil
+		return nil, fmt.Errorf("codex returned no quota windows")
 	}
 
 	return &QuotaSnapshot{
@@ -1284,6 +1283,26 @@ func (st *codexTurnStreamState) processJSONLLine(sess *codexSession, rawLine []b
 		return
 	}
 
+	if ev.Usage != nil {
+		tot := ev.Usage.TotalTokens
+		if tot == 0 {
+			tot = ev.Usage.InputTokens + ev.Usage.OutputTokens
+		}
+		u := &TokenUsage{
+			InputTokens:       ev.Usage.InputTokens,
+			OutputTokens:      ev.Usage.OutputTokens,
+			CachedReadTokens:  ev.Usage.CachedInputTokens,
+			CachedWriteTokens: ev.Usage.CacheWriteInputTokens,
+			ThoughtTokens:     ev.Usage.ReasoningOutputTokens,
+			TotalTokens:       tot,
+		}
+		st.lastUsage = u
+		st.emit(StreamEvent{
+			Type:  StreamUsageUpdate,
+			Usage: u,
+		})
+	}
+
 	switch ev.Type {
 	case "thread.started":
 		tid := strings.TrimSpace(ev.ThreadID)
@@ -1297,27 +1316,6 @@ func (st *codexTurnStreamState) processJSONLLine(sess *codexSession, rawLine []b
 	case "item.started", "item.updated", "item.completed":
 		if ev.Item != nil {
 			st.processItemEvent(ev.Type, ev.Item)
-		}
-
-	case "turn.completed":
-		if ev.Usage != nil {
-			tot := ev.Usage.TotalTokens
-			if tot == 0 {
-				tot = ev.Usage.InputTokens + ev.Usage.OutputTokens
-			}
-			u := &TokenUsage{
-				InputTokens:       ev.Usage.InputTokens,
-				OutputTokens:      ev.Usage.OutputTokens,
-				CachedReadTokens:  ev.Usage.CachedInputTokens,
-				CachedWriteTokens: ev.Usage.CacheWriteInputTokens,
-				ThoughtTokens:     ev.Usage.ReasoningOutputTokens,
-				TotalTokens:       tot,
-			}
-			st.lastUsage = u
-			st.emit(StreamEvent{
-				Type:  StreamUsageUpdate,
-				Usage: u,
-			})
 		}
 
 	case "turn.failed":

@@ -103,12 +103,13 @@ type AgentStateSnapshot struct {
 
 // AgentUsage holds cumulative measurements across sessions and resumptions.
 type AgentUsage struct {
-	InputTokens      int64 `json:"input_tokens,omitempty"`
-	CachedReadTokens int64 `json:"cached_read_tokens,omitempty"`
-	OutputTokens     int64 `json:"output_tokens,omitempty"`
-	ThoughtTokens    int64 `json:"thought_tokens,omitempty"`
-	TotalTokens      int64 `json:"total_tokens,omitempty"`
-	DurationMs       int64 `json:"duration_ms,omitempty"`
+	InputTokens       int64 `json:"input_tokens,omitempty"`
+	CachedWriteTokens int64 `json:"cached_write_tokens,omitempty"`
+	CachedReadTokens  int64 `json:"cached_read_tokens,omitempty"`
+	OutputTokens      int64 `json:"output_tokens,omitempty"`
+	ThoughtTokens     int64 `json:"thought_tokens,omitempty"`
+	TotalTokens       int64 `json:"total_tokens,omitempty"`
+	DurationMs        int64 `json:"duration_ms,omitempty"`
 }
 
 // RunMemberOverride persists per-role overrides for persona, provider, model, effort, autonomy, and skills on a Team Run.
@@ -123,16 +124,17 @@ type RunMemberOverride struct {
 
 // RunMetrics aggregates consumption and execution metrics for a Team Run.
 type RunMetrics struct {
-	CachedReadTokens int64    `json:"cached_read_tokens,omitempty"`
-	TotalTurns       int      `json:"total_turns"`
-	TotalToolCalls   int      `json:"total_tool_calls"`
-	InputTokens      int64    `json:"input_tokens"`
-	OutputTokens     int64    `json:"output_tokens"`
-	ThoughtTokens    int64    `json:"thought_tokens"`
-	TotalTokens      int64    `json:"total_tokens"`
-	WallTimeMs       int64    `json:"wall_time_ms"`
-	StartQuotaPct    *float64 `json:"start_quota_pct,omitempty"`
-	LastQuotaPct     *float64 `json:"last_quota_pct,omitempty"`
+	CachedWriteTokens int64    `json:"cached_write_tokens,omitempty"`
+	CachedReadTokens  int64    `json:"cached_read_tokens,omitempty"`
+	TotalTurns        int      `json:"total_turns"`
+	TotalToolCalls    int      `json:"total_tool_calls"`
+	InputTokens       int64    `json:"input_tokens"`
+	OutputTokens      int64    `json:"output_tokens"`
+	ThoughtTokens     int64    `json:"thought_tokens"`
+	TotalTokens       int64    `json:"total_tokens"`
+	WallTimeMs        int64    `json:"wall_time_ms"`
+	StartQuotaPct     *float64 `json:"start_quota_pct,omitempty"`
+	LastQuotaPct      *float64 `json:"last_quota_pct,omitempty"`
 }
 
 // RunRecord stores metadata and state for a Team Run in state/runs/<run_id>/run.json.

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -89,7 +90,7 @@ func runFakeAgyMain(args []string) {
               "name": "Weekly Limit Remaining",
               "window": "weekly",
               "remaining_fraction": 0.325,
-              "reset_time": "2026-12-18T22:06:21Z"
+              "reset_time": "2026-12-18T22:06:21.123456789Z"
             },
             {
               "id": "gemini-5h",
@@ -274,6 +275,15 @@ func runFakeAgyACPServer(_ []string) {
 							promptText := ""
 							if len(p.Prompt) > 0 {
 								promptText = p.Prompt[0].Text
+							}
+
+							if promptText == "WAIT_FOR_CANCEL" {
+								send(map[string]any{
+									"jsonrpc": "2.0", "method": "session/update",
+									"params": map[string]any{"sessionId": p.SessionID,
+										"update": map[string]any{"sessionUpdate": "usage_update", "used": 1}},
+								})
+								return
 							}
 
 							if snapLoaded && (!snapModelSet || !snapModeSet) {
@@ -487,6 +497,9 @@ func TestAgyAdapterProtocolIsolationPermissionsAndResume(t *testing.T) {
 	if got := quota.MinRemainingPctForModel("Gemini 4 Carbon"); math.Abs(got-32.5) > 0.01 {
 		t.Fatalf("expected gemini min remaining pct 32.5, got %v", got)
 	}
+	if reset := quota.Groups[0].Buckets[0].ResetTime; reset == nil || reset.Nanosecond() != 123456789 {
+		t.Fatalf("unexpected Gemini quota reset: %v", reset)
+	}
 	if got := quota.MinRemainingPctForModel("Claude Opus 5.5"); math.Abs(got-100.0) > 0.01 {
 		t.Fatalf("expected claude 3p min remaining pct 100.0, got %v", got)
 	}
@@ -522,6 +535,17 @@ func TestAgyAdapterProtocolIsolationPermissionsAndResume(t *testing.T) {
 	mcpJSON, err := os.ReadFile(filepath.Join(stateDir, "agy-gemini", "config", "mcp_config.json"))
 	if err != nil || strings.TrimSpace(string(mcpJSON)) != `{"mcpServers":{}}` {
 		t.Fatalf("unexpected isolated mcp_config.json: %q err=%v", string(mcpJSON), err)
+	}
+
+	// A cancellation from within PromptTurn must not close its own session.
+	turnCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := sess.PromptTurn(turnCtx, "WAIT_FOR_CANCEL", func(ev StreamEvent) {
+		if ev.Type == StreamUsageUpdate {
+			cancel()
+		}
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context cancellation, got %v", err)
 	}
 
 	var gotTitle, gotThought string
@@ -599,6 +623,10 @@ func TestCodexAdapterDoctorAndMockAdapter(t *testing.T) {
 	}
 	if _, err := cdx.StartSession(ctx, SessionConfig{}); err == nil {
 		t.Fatalf("expected Codex StartSession to return ErrBackendUnavailable")
+	}
+
+	if _, err := cdx.QueryQuota(ctx); !errors.Is(err, ErrBackendUnavailable) {
+		t.Fatalf("missing binary: %v", err)
 	}
 
 	mock := NewMockAdapter(nil)
@@ -1508,5 +1536,87 @@ esac
 	h, err := a.Doctor(context.Background())
 	if err != nil || !h.Authenticated || h.Details["oauth_token"] != "cli_keychain" {
 		t.Fatalf("%+v %v", h, err)
+	}
+}
+
+func TestACPUsageNormalization(t *testing.T) {
+	for _, tc := range []struct{ input, total, output int64 }{
+		{10, 115, 5}, {110, 115, 5}, {10, 0, 5},
+		{10, 135, 25}, {110, 135, 25},
+	} {
+		raw := acpUsage{InputTokens: tc.input, CachedReadTokens: 90, CachedWriteTokens: 10,
+			OutputTokens: 5, ThoughtTokens: 20, TotalTokens: tc.total}
+		got := raw.normalized()
+		if got.InputTokens != 110 || got.OutputTokens != tc.output || got.TotalTokens != 110+tc.output ||
+			got.CachedReadTokens != 90 || got.CachedWriteTokens != 10 || got.ThoughtTokens != 20 {
+			t.Errorf("%+v normalized to %+v", raw, got)
+		}
+	}
+}
+
+func TestCodexQuotaWindowFormats(t *testing.T) {
+	for _, tc := range []struct {
+		raw       string
+		remaining float64
+		millis    int64
+	}{
+		{`{"usedPercent":1.25,"resetsAt":1700000000}`, 98.75, 1700000000000},
+		{`{"usedPercent":-1,"resetsAt":1700000000123}`, 100, 1700000000123},
+		{`{"usedPercent":101,"resetsAt":"2023-11-14T22:13:20.123Z"}`, 0, 1700000000123},
+		{`{"usedPercent":20,"resetsAt":null}`, 80, 0},
+	} {
+		var w codexRateLimitWindow
+		if err := json.Unmarshal([]byte(tc.raw), &w); err != nil {
+			t.Fatal(err)
+		}
+		b, ok := buildCodexQuotaBucket("codex", "weekly", &w, false)
+		if !ok || b.RemainingPct != tc.remaining || (b.ResetTime == nil) != (tc.millis == 0) ||
+			b.ResetTime != nil && b.ResetTime.UnixMilli() != tc.millis {
+			t.Errorf("%s: %+v", tc.raw, b)
+		}
+	}
+}
+
+func TestCodexLastUsageOnFailure(t *testing.T) {
+	st := newCodexTurnStreamState(nil)
+	st.processJSONLLine(nil, []byte(`{"type":"turn.failed","usage":{"input_tokens":10,"cached_input_tokens":8,"output_tokens":3}}`))
+	if !st.turnFailed || st.lastUsage == nil || st.lastUsage.TotalTokens != 13 || st.lastUsage.CachedReadTokens != 8 {
+		t.Fatalf("usage on failure: %+v", st.lastUsage)
+	}
+}
+
+func TestCodexQuotaFailures(t *testing.T) {
+	t.Setenv("CODEX_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "codex")
+	writeCLI := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCLI("exit 1")
+	c := NewCodexAdapter(CodexConfig{BinaryPath: bin, RealCodexDir: dir})
+	ctx := context.Background()
+	if _, err := c.QueryQuota(ctx); !errors.Is(err, ErrBackendUnavailable) {
+		t.Fatalf("missing auth: %v", err)
+	}
+	t.Setenv("CODEX_API_KEY", "fake")
+	for _, script := range []string{
+		"exit 1",
+		`read init; echo '{"id":1,"error":{"code":1}}'`,
+		`read init; echo '{"id":1,"result":{}}'; read ready; read request; echo '{"id":2,"result":{"rateLimits":"bad"}}'`,
+	} {
+		writeCLI(script)
+		if _, err := c.QueryQuota(ctx); err == nil || errors.Is(err, ErrBackendUnavailable) {
+			t.Fatalf("expected app-server failure, got %v", err)
+		}
+	}
+	writeCLI("read init; read next") // Wait for a second line without replying.
+	deadline, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	if _, err := c.QueryQuota(deadline); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline, got %v", err)
 	}
 }

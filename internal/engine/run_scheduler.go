@@ -131,6 +131,7 @@ func (s *turnSlot) release() {
 }
 
 type activeTurnObservation struct {
+	cancel            context.CancelFunc
 	calledSend        bool
 	calledCompleteRun bool
 	calledAskUser     bool
@@ -1163,7 +1164,9 @@ func (rt *runRuntime) executeAgentTurn(runCtx context.Context, ag *agentRuntime,
 	readonly := ag.resolved.WorkspaceAccess == config.WorkspaceReadOnly
 	roots := append(contextDirs(ag.effectiveCwd, rt.ContextPaths, rt.FocusFiles), ag.effectiveCwd)
 	slot := newTurnSlot(rt.sem, rt.engine.wsLocks, roots, readonly)
-	obs := &activeTurnObservation{}
+	turnCtx, cancel := context.WithCancel(runCtx)
+	defer cancel()
+	obs := &activeTurnObservation{cancel: cancel}
 
 	defer func() {
 		slot.release()
@@ -1228,7 +1231,7 @@ func (rt *runRuntime) executeAgentTurn(runCtx context.Context, ag *agentRuntime,
 		"messages": len(batch),
 	})
 
-	res, turnErr := sess.PromptTurn(runCtx, prompt, func(ev adapter.StreamEvent) {
+	res, turnErr := sess.PromptTurn(turnCtx, prompt, func(ev adapter.StreamEvent) {
 		switch ev.Type {
 		case adapter.StreamThoughtDelta:
 			_, _ = rt.engine.store.AppendRunEvent(rt.runID, "thought_delta", ag.id, map[string]string{"text": ev.Text})
@@ -1273,8 +1276,11 @@ func (rt *runRuntime) executeAgentTurn(runCtx context.Context, ag *agentRuntime,
 		ag.providerSessionID = sid
 		ag.lastBackend = ag.resolved.Backend
 	}
-	if turnErr == nil {
+	completed := turnErr == nil || obs.calledCompleteRun
+	if completed || res.Usage != nil {
 		ag.addUsage(res)
+	}
+	if completed {
 		ag.turnsCompleted++
 		ag.turnsInScope++
 		rt.totalTurns++
@@ -1283,7 +1289,7 @@ func (rt *runRuntime) executeAgentTurn(runCtx context.Context, ag *agentRuntime,
 			ag.lastOutput = res.Text
 		}
 	}
-	usage := ag.usage
+	usage, turns, tools := ag.usage, ag.turnsCompleted, ag.toolCalls
 	totTurns := rt.totalTurns
 	totTools := rt.totalToolCalls
 	wallMs := rt.currentWallTimeMsLocked()
@@ -1303,13 +1309,17 @@ func (rt *runRuntime) executeAgentTurn(runCtx context.Context, ag *agentRuntime,
 
 	// Update run metrics in run.json.
 	_, _ = rt.engine.store.MutateRun(rt.runID, func(r *store.RunRecord) error {
-		r.Metrics.TotalTurns = totTurns
-		r.Metrics.TotalToolCalls = totTools
+		r.Metrics.TotalTurns = max(r.Metrics.TotalTurns, totTurns)
+		r.Metrics.TotalToolCalls = max(r.Metrics.TotalToolCalls, totTools)
 		r.Metrics.WallTimeMs = wallMs
 		snap := r.Agents[ag.id]
 		snap.AgentUsage = usage
+		snap.TurnsCompleted = turns
+		snap.ToolCalls = tools
+		snap.UpdatedAt = time.Now().UTC()
 		r.Agents[ag.id] = snap
-		if turnErr == nil && res.Usage != nil {
+		if res.Usage != nil {
+			r.Metrics.CachedWriteTokens += res.Usage.CachedWriteTokens
 			r.Metrics.CachedReadTokens += res.Usage.CachedReadTokens
 			r.Metrics.InputTokens += res.Usage.InputTokens
 			r.Metrics.OutputTokens += res.Usage.OutputTokens
@@ -1319,17 +1329,13 @@ func (rt *runRuntime) executeAgentTurn(runCtx context.Context, ag *agentRuntime,
 		return nil
 	})
 
-	if turnErr != nil {
-		if !rt.isTerminalOrCompleting() {
-			_, _ = rt.engine.store.AppendRunEvent(rt.runID, "turn_cancelled_or_failed", ag.id, map[string]string{"error": turnErr.Error()})
+	if !completed {
+		if res.Usage == nil && rt.isTerminalOrCompleting() {
+			return
 		}
-		rt.mu.Lock()
-		pc := rt.pendingCompletion
-		alreadyTerm := rt.status.IsTerminal()
-		rt.mu.Unlock()
-		if pc != nil && pc.agentID == ag.id && !alreadyTerm {
-			rt.finalizeRun(store.RunStatusCompleted, pc.status, pc.summary, pc.recommendedArtifacts)
-		}
+		_, _ = rt.engine.store.AppendRunEvent(rt.runID, "turn_cancelled_or_failed", ag.id, map[string]any{
+			"error": turnErr.Error(), "usage": res.Usage, "tool_calls_count": res.ToolCallsCount,
+		})
 		return
 	}
 
@@ -1978,9 +1984,20 @@ func (rt *runRuntime) handleCompleteRun(agentID, status, summary string, recomme
 		timer := time.AfterFunc(grace, func() {
 			rt.mu.Lock()
 			pc := rt.pendingCompletion
-			alreadyTerm := rt.status.IsTerminal()
+			if pc == nil || rt.status.IsTerminal() {
+				rt.mu.Unlock()
+				return
+			}
+			// Let the caller persist the last streamed usage and turn_completed
+			// before it finalizes the run. Closing the session here races that write.
+			var cancel context.CancelFunc
+			if ag := rt.agents[pc.agentID]; ag != nil && ag.currentObs != nil {
+				cancel = ag.currentObs.cancel
+			}
 			rt.mu.Unlock()
-			if pc != nil && !alreadyTerm {
+			if cancel != nil {
+				cancel()
+			} else {
 				rt.finalizeRun(store.RunStatusCompleted, pc.status, pc.summary, pc.recommendedArtifacts)
 			}
 		})
@@ -2041,6 +2058,7 @@ func (ag *agentRuntime) addUsage(res adapter.TurnResult) {
 	if u := res.Usage; u != nil {
 		ag.usage.InputTokens += u.InputTokens
 		ag.usage.CachedReadTokens += u.CachedReadTokens
+		ag.usage.CachedWriteTokens += u.CachedWriteTokens
 		ag.usage.OutputTokens += u.OutputTokens
 		ag.usage.ThoughtTokens += u.ThoughtTokens
 		ag.usage.TotalTokens += u.TotalTokens
@@ -2082,6 +2100,25 @@ func (rt *runRuntime) snapshotAllAgentsLocked() map[string]store.AgentStateSnaps
 		}
 	}
 	return out
+}
+
+func mergeAgentSnapshots(r *store.RunRecord, agentSnaps map[string]store.AgentStateSnapshot) {
+	if r.Agents == nil {
+		r.Agents = make(map[string]store.AgentStateSnapshot, len(agentSnaps))
+	}
+	for id, snap := range agentSnaps {
+		// Close may have released a turn that already saved newer usage.
+		existing := r.Agents[id]
+		if existing.UpdatedAt.After(snap.UpdatedAt) {
+			continue
+		}
+		if existing.TotalTokens > snap.TotalTokens || existing.TurnsCompleted > snap.TurnsCompleted {
+			snap.AgentUsage = existing.AgentUsage
+		}
+		snap.TurnsCompleted = max(existing.TurnsCompleted, snap.TurnsCompleted)
+		snap.ToolCalls = max(existing.ToolCalls, snap.ToolCalls)
+		r.Agents[id] = snap
+	}
 }
 
 func (rt *runRuntime) parkWaitingUser(actorID string) {
@@ -2151,12 +2188,7 @@ func (rt *runRuntime) parkWaitingUser(actorID string) {
 		r.Status = store.RunStatusWaitingUser
 		r.PauseReason = ""
 		r.Metrics.WallTimeMs = wallMs
-		if r.Agents == nil {
-			r.Agents = make(map[string]store.AgentStateSnapshot, len(agentSnaps))
-		}
-		for id, snap := range agentSnaps {
-			r.Agents[id] = snap
-		}
+		mergeAgentSnapshots(r, agentSnaps)
 		return nil
 	})
 
@@ -2214,12 +2246,7 @@ func (rt *runRuntime) finalizeRun(finalStatus store.RunStatus, completionStatus,
 		}
 		r.CompletedAt = &now
 		r.Metrics.WallTimeMs = wallMs
-		if r.Agents == nil {
-			r.Agents = make(map[string]store.AgentStateSnapshot, len(agentSnaps))
-		}
-		for id, snap := range agentSnaps {
-			r.Agents[id] = snap
-		}
+		mergeAgentSnapshots(r, agentSnaps)
 		return nil
 	})
 
@@ -2248,10 +2275,7 @@ func (rt *runRuntime) syncAgentToStore(ag *agentRuntime) {
 	rt.mu.Unlock()
 
 	_, _ = rt.engine.store.MutateRun(rt.runID, func(r *store.RunRecord) error {
-		if r.Agents == nil {
-			r.Agents = make(map[string]store.AgentStateSnapshot)
-		}
-		r.Agents[ag.id] = snap
+		mergeAgentSnapshots(r, map[string]store.AgentStateSnapshot{ag.id: snap})
 		return nil
 	})
 }
@@ -2569,12 +2593,7 @@ func (e *Engine) pauseRunWithStatus(runID string, pauseStatus store.RunStatus, r
 		r.Status = pauseStatus
 		r.PauseReason = reason
 		r.Metrics.WallTimeMs = wallMs
-		if r.Agents == nil {
-			r.Agents = make(map[string]store.AgentStateSnapshot, len(agentSnaps))
-		}
-		for id, snap := range agentSnaps {
-			r.Agents[id] = snap
-		}
+		mergeAgentSnapshots(r, agentSnaps)
 		return nil
 	})
 	_, _ = e.store.AppendRunEvent(runID, "run_paused", "system", map[string]string{
@@ -2588,6 +2607,9 @@ func (e *Engine) pauseRunWithStatus(runID string, pauseStatus store.RunStatus, r
 	// deadlock the scheduler, which waits for this turn before closing it.
 	if pauseStatus != store.RunStatusPausedQuota {
 		<-rt.doneCh
+		if err == nil {
+			return e.store.GetRun(runID)
+		}
 	}
 	return rec, err
 }

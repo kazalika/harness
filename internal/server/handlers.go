@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -81,6 +82,7 @@ type SystemStatusResponse struct {
 	Doctor            engine.SystemDoctorReport                 `json:"doctor"`
 	Models            []adapter.ModelInfo                       `json:"models"`
 	ModelsByBackend   map[string][]adapter.ModelInfo            `json:"models_by_backend"`
+	QuotaErrors       map[string]string                         `json:"quota_errors,omitempty"`
 	Quota             *adapter.QuotaSnapshot                    `json:"quota,omitempty"`
 	Quotas            map[string]*adapter.QuotaSnapshot         `json:"quotas,omitempty"`
 }
@@ -97,14 +99,22 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 	activePS := ws.EffectiveProfileSet("")
 	profileSets := copyProfileSets(ws)
 
+	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	if r.URL.Query().Get("quotas") == "1" {
+		cache := s.getQuotaSnapshots(r.Context(), activePS, profileSets, refresh)
+		writeJSON(w, http.StatusOK, cache)
+		return
+	}
+
+	// Quotas have an independent deadline and do not depend on diagnostics.
+	quotaResult := make(chan quotaCacheState, 1)
+	go func() {
+		quotaResult <- s.getQuotaSnapshots(r.Context(), activePS, profileSets, refresh)
+	}()
+
 	doc, _ := s.eng.Doctor(ctx)
 	if doc.Backends == nil {
 		doc.Backends = []adapter.BackendHealth{}
-	}
-
-	readyByBackend := make(map[string]bool, len(doc.Backends))
-	for _, bh := range doc.Backends {
-		readyByBackend[strings.ToLower(bh.Backend)] = bh.Ready
 	}
 
 	models := []adapter.ModelInfo{}
@@ -121,9 +131,7 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 		models = append(models, list...)
 	}
 
-	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
-	primaryQuota, allQuotas := s.getQuotaSnapshots(ctx, activePS, profileSets, readyByBackend, refresh)
-
+	cache := <-quotaResult
 	writeJSON(w, http.StatusOK, SystemStatusResponse{
 		UpgradeStatus:     s.upgradeStatus(r.Context()),
 		HomeDir:           ws.HomeDir,
@@ -134,8 +142,9 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 		Doctor:            doc,
 		Models:            models,
 		ModelsByBackend:   modelsByBackend,
-		Quota:             primaryQuota,
-		Quotas:            allQuotas,
+		Quota:             cache.Quota,
+		QuotaErrors:       cache.QuotaErrors,
+		Quotas:            cache.Quotas,
 	})
 }
 
@@ -143,37 +152,52 @@ func (s *Server) getQuotaSnapshots(
 	ctx context.Context,
 	activePS string,
 	profileSets map[string]map[string]config.ModelProfile,
-	readyByBackend map[string]bool,
 	forceRefresh bool,
-) (*adapter.QuotaSnapshot, map[string]*adapter.QuotaSnapshot) {
+) quotaCacheState {
+	started := time.Now()
 	s.quotaMu.Lock()
 	defer s.quotaMu.Unlock()
 
-	if !forceRefresh && !s.quotaCache.fetchedAt.IsZero() && time.Since(s.quotaCache.fetchedAt) < s.quotaCacheTTL {
-		return s.quotaCache.primary, s.quotaCache.quotas
+	// Share an overlapping refresh. Previously returned maps may still be encoding.
+	if s.quotaCache.fetchedAt.After(started) || (!forceRefresh && time.Since(s.quotaCache.fetchedAt) < s.quotaCacheTTL) {
+		return s.quotaCache
 	}
 
 	quotas := make(map[string]*adapter.QuotaSnapshot)
+	maps.Copy(quotas, s.quotaCache.Quotas)
+	failures := make(map[string]string)
+	qCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
 	var qMu sync.Mutex
 	var qWG sync.WaitGroup
 	for _, ad := range s.eng.ListAdapters() {
-		name := strings.ToLower(ad.Name())
-		// Skip querying unready external binaries to keep status fast, except mock or ready adapters.
-		if ready, known := readyByBackend[name]; known && !ready && name != "mock" {
-			continue
-		}
 		qWG.Add(1)
-		go func(ad adapter.BackendAdapter, name string) {
+		go func() {
 			defer qWG.Done()
-			qCtx, qCancel := context.WithTimeout(ctx, 6*time.Second)
+			name := strings.ToLower(ad.Name())
 			snap, err := ad.QueryQuota(qCtx)
-			qCancel()
+			qMu.Lock()
+			defer qMu.Unlock()
 			if err == nil && snap != nil {
-				qMu.Lock()
-				quotas[name] = snap
-				qMu.Unlock()
+				for _, group := range snap.Groups {
+					if len(group.Buckets) > 0 {
+						quotas[name] = snap
+						return
+					}
+				}
 			}
-		}(ad, name)
+			// CLI errors can contain raw stderr. Expose only the failure category.
+			switch {
+			case errors.Is(err, adapter.ErrBackendUnavailable) && quotas[name] == nil:
+				return // Optional CLI never configured on this machine.
+			case errors.Is(err, context.DeadlineExceeded) || qCtx.Err() == context.DeadlineExceeded:
+				failures[name] = "quota request timed out"
+			case err != nil:
+				failures[name] = "quota request failed"
+			default:
+				failures[name] = "no quota data"
+			}
+		}()
 	}
 	qWG.Wait()
 
@@ -207,12 +231,16 @@ func (s *Server) getQuotaSnapshots(
 		}
 	}
 
-	s.quotaCache = quotaCacheState{
-		fetchedAt: time.Now(),
-		quotas:    quotas,
-		primary:   primary,
+	if ctx.Err() != nil {
+		return s.quotaCache
 	}
-	return primary, quotas
+	s.quotaCache = quotaCacheState{
+		QuotaErrors: failures,
+		fetchedAt:   time.Now(),
+		Quotas:      quotas,
+		Quota:       primary,
+	}
+	return s.quotaCache
 }
 
 func copyProfileSets(ws *config.Workspace) map[string]map[string]config.ModelProfile {

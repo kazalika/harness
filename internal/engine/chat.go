@@ -518,8 +518,13 @@ func (e *Engine) runChatTurnLocked(ctx context.Context, rt *chatRuntime, chatID,
 	})
 
 	if turnErr != nil {
-		if human {
-			_, _ = e.store.AppendChatEvent(chatID, "turn_failed", "assistant", map[string]string{"error": turnErr.Error()})
+		if !human && res.Usage == nil && (turnErr == ErrDraining || e.lifetime.Err() != nil) {
+			return &res, turnErr
+		}
+		if _, err := e.store.AppendChatEvent(chatID, "turn_failed", "assistant", map[string]any{
+			"error": turnErr.Error(), "usage": res.Usage,
+		}); err != nil {
+			log.Printf("chat %s: %v", chatID, err)
 		}
 		return &res, turnErr
 	}
@@ -863,12 +868,13 @@ func (e *Engine) drainCuratorWakeups(chatID string, rt *chatRuntime) {
 		rt.autoWakeupsSinceUser++
 		rt.mu.Unlock()
 
+		var res *adapter.TurnResult
 		data, err := json.Marshal(batch)
 		if err == nil {
 			prompt := "[Уведомление Harness о запущенных командах]\n" + string(data)
-			_, err = e.runChatTurnLocked(e.lifetime, rt, chatID, prompt, false)
+			res, err = e.runChatTurnLocked(e.lifetime, rt, chatID, prompt, false)
 		}
-		if err != nil && err != ErrDraining && e.lifetime.Err() == nil {
+		if res == nil && err != nil && err != ErrDraining && e.lifetime.Err() == nil {
 			if _, writeErr := e.store.AppendChatEvent(chatID, "turn_failed", "assistant", map[string]string{"error": err.Error()}); writeErr != nil {
 				log.Printf("curator %s: %v", chatID, writeErr)
 			}

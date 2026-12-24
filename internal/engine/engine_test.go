@@ -1000,6 +1000,23 @@ func runFakeEngineAgyACP() {
 								promptTxt = p.Prompt[0].Text
 							}
 
+							send(map[string]any{
+								"jsonrpc": "2.0", "method": "session/update",
+								"params": map[string]any{"sessionId": p.SessionID, "update": map[string]any{
+									"sessionUpdate": "usage_update",
+									"_meta": map[string]any{"antigravity": map[string]any{"turnUsage": map[string]int64{
+										"inputTokens": 10, "cachedReadTokens": 90, "cachedWriteTokens": 5, "outputTokens": 3, "totalTokens": 108,
+									}}},
+								}},
+							})
+							if strings.Contains(promptTxt, "STOP_DURING_STREAM") {
+								return // Leave session/prompt pending until the test stops the run.
+							}
+							if strings.Contains(promptTxt, "FAIL_CHAT") {
+								send(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32000, "message": "failed"}})
+								return
+							}
+
 							// Call team_complete_run over real HTTP /mcp while session/prompt is still in flight!
 							txt, isErr, cErr := adapter.CallHTTPMCPTool(context.Background(), http.DefaultClient, endpoint, tok, "team_complete_run", map[string]any{
 								"status":  "success",
@@ -1015,7 +1032,6 @@ func runFakeEngineAgyACP() {
 							}
 
 							if strings.Contains(promptTxt, "HANG_AFTER_COMPLETE") {
-								time.Sleep(10 * time.Second)
 								return
 							}
 
@@ -1154,11 +1170,88 @@ members:
 	if err != nil || fr2.Status != store.RunStatusCompleted {
 		t.Fatalf("expected safety timer to finalize run as completed, got %+v err=%v", fr2, err)
 	}
-	ev2, _ := st.ReadRunEvents(r2.ID, 0)
-	for _, ev := range ev2 {
-		if ev.Type == "turn_cancelled_or_failed" {
-			t.Fatalf("unexpected turn_cancelled_or_failed when safety timer finalized run: %s", string(ev.Payload))
+	check := func(r *store.RunRecord, turns int, kind string) {
+		t.Helper()
+		a := r.Agents["coder"]
+		if a.TurnsCompleted != turns || r.Metrics.TotalTurns != turns || a.TotalTokens != 108 ||
+			r.Metrics.TotalTokens != 108 || a.InputTokens != 105 || r.Metrics.InputTokens != 105 ||
+			a.CachedWriteTokens != 5 || r.Metrics.CachedWriteTokens != 5 {
+			t.Fatalf("unexpected usage: %+v %+v", a, r.Metrics)
 		}
+		events, err := st.ReadRunEvents(r.ID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, ev := range events {
+			if ev.Type == "run_completed" && count != 1 {
+				t.Fatal("run completed before its turn")
+			}
+			if ev.Type == "turn_completed" || ev.Type == "turn_cancelled_or_failed" {
+				count++
+				var result adapter.TurnResult
+				if err := json.Unmarshal(ev.Payload, &result); err != nil || ev.Type != kind || result.Usage == nil || result.Usage.TotalTokens != 108 {
+					t.Fatalf("unexpected event: %s %s", ev.Type, ev.Payload)
+				}
+			}
+		}
+		if count != 1 {
+			t.Fatalf("got %d final turn events", count)
+		}
+	}
+	check(fr2, 1, "turn_completed")
+
+	r3, err := eng.StartRun(ctx, StartRunParams{TeamID: "acp-clean-team", Goal: "STOP_DURING_STREAM"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, live, unsubscribe, err := st.SubscribeRun(r3.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsubscribe()
+	waitUsage := func() {
+		for _, ev := range replay {
+			if ev.Type == "usage_update" {
+				return
+			}
+		}
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case ev := <-live:
+				if ev.Type == "usage_update" {
+					return
+				}
+			case <-deadline:
+				t.Fatal("missing usage_update")
+			}
+		}
+	}
+	waitUsage()
+	if err := eng.StopRun(ctx, r3.ID); err != nil {
+		t.Fatal(err)
+	}
+	fr3, err := st.GetRun(r3.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(fr3, 0, "turn_cancelled_or_failed")
+
+	chat, err := eng.CreateChat(ctx, CreateChatParams{Backend: "agy", Model: "Gemini 4 Neon"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.SendChatMessage(ctx, chat.ID, "FAIL_CHAT"); err == nil {
+		t.Fatal("expected failed turn")
+	}
+	events, err := st.ReadChatEvents(chat.ID, 0)
+	if err != nil || len(events) == 0 {
+		t.Fatalf("chat events: %v", err)
+	}
+	last := events[len(events)-1]
+	if last.Type != "turn_failed" || !bytes.Contains(last.Payload, []byte(`"total_tokens":108`)) {
+		t.Fatalf("lost chat usage: %s %s", last.Type, last.Payload)
 	}
 }
 
@@ -2616,5 +2709,24 @@ func TestAgentUsageAcrossSessions(t *testing.T) {
 	}
 	if snap.AgentUsage != (store.AgentUsage{DurationMs: 100, InputTokens: 200, CachedReadTokens: 180, OutputTokens: 40, ThoughtTokens: 4, TotalTokens: 240}) {
 		t.Fatalf("usage: %+v", snap)
+	}
+}
+
+func TestMergeAgentSnapshotsPreservesTurnMetrics(t *testing.T) {
+	now := time.Now().UTC()
+	saved := store.AgentStateSnapshot{
+		AgentUsage: store.AgentUsage{InputTokens: 105, CachedReadTokens: 90, CachedWriteTokens: 5, OutputTokens: 3, TotalTokens: 108},
+		UpdatedAt:  now, TurnsCompleted: 2, ToolCalls: 3, Status: store.AgentStatusThinking,
+	}
+	for _, delta := range []time.Duration{-time.Second, 0, time.Second} {
+		r := store.RunRecord{Agents: map[string]store.AgentStateSnapshot{"coder": saved}}
+		mergeAgentSnapshots(&r, map[string]store.AgentStateSnapshot{
+			"coder": {UpdatedAt: now.Add(delta), Status: store.AgentStatusIdle},
+		})
+		got := r.Agents["coder"]
+		if got.AgentUsage != saved.AgentUsage || got.TurnsCompleted != 2 || got.ToolCalls != 3 ||
+			(got.Status == store.AgentStatusIdle) != (delta >= 0) {
+			t.Errorf("delta %s: %+v", delta, got)
+		}
 	}
 }

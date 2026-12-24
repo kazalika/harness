@@ -126,6 +126,7 @@ type SessionConfig struct {
 
 // TokenUsage captures per-turn token metrics reported by the CLI backend.
 type TokenUsage struct {
+	// InputTokens includes both cached reads and writes.
 	InputTokens       int64 `json:"input_tokens"`
 	OutputTokens      int64 `json:"output_tokens"`
 	CachedReadTokens  int64 `json:"cached_read_tokens,omitempty"`

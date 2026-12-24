@@ -150,6 +150,29 @@ func TestLoopbackOnlyAndBootstrapCookieCSRFDefense(t *testing.T) {
 	if !strings.Contains(string(bodyBytes), "harness ui") || !strings.Contains(string(bodyBytes), "auth.token") {
 		t.Fatalf("expected login prompt instructions on unauthenticated GET /, got: %s", string(bodyBytes))
 	}
+	const faviconLink = `<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">`
+	if !strings.Contains(string(bodyBytes), faviconLink) {
+		t.Fatal("missing favicon on login page")
+	}
+
+	t.Run("PublicFavicon", func(t *testing.T) {
+		ico, err := noRedirectClient.Get(env.baseURL + "/favicon.ico")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ico.Body.Close()
+		if ico.StatusCode != http.StatusFound || ico.Header.Get("Location") != "/static/favicon.svg" {
+			t.Fatalf("unexpected favicon redirect: %s %q", ico.Status, ico.Header.Get("Location"))
+		}
+		svg, err := noRedirectClient.Get(env.baseURL + "/static/favicon.svg")
+		if err != nil {
+			t.Fatal(err)
+		}
+		svg.Body.Close()
+		if svg.StatusCode != http.StatusOK || svg.Header.Get("Content-Type") != "image/svg+xml" {
+			t.Fatalf("unexpected favicon response: %s %q", svg.Status, svg.Header.Get("Content-Type"))
+		}
+	})
 
 	// 2. Unauthenticated /api/* must return 401.
 	apiResp, err := noRedirectClient.Get(env.baseURL + "/api/system/status")
@@ -214,6 +237,9 @@ func TestLoopbackOnlyAndBootstrapCookieCSRFDefense(t *testing.T) {
 	if !strings.Contains(string(uiHTML), `/static/app.js`) {
 		t.Fatalf("expected SPA index.html, got: %s", string(uiHTML))
 	}
+	if !strings.Contains(string(uiHTML), faviconLink) {
+		t.Fatal("missing favicon on index.html")
+	}
 
 	// Verify embedded JS has zero external CDN links and escapes HTML entities.
 	mdResp, err := cookieClient.Get(env.baseURL + "/static/markdown.js")
@@ -263,6 +289,15 @@ func TestLoopbackOnlyAndBootstrapCookieCSRFDefense(t *testing.T) {
 	}
 }
 
+type unavailableQuota struct {
+	*adapter.MockAdapter
+	err error
+}
+
+func (a unavailableQuota) QueryQuota(context.Context) (*adapter.QuotaSnapshot, error) {
+	return nil, a.err
+}
+
 func TestSystemCatalogAndQuotaCache(t *testing.T) {
 	env := setupTestServer(t, nil)
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -301,6 +336,13 @@ func TestSystemCatalogAndQuotaCache(t *testing.T) {
 		}},
 	})
 
+	env.eng.RegisterAdapter(unavailableQuota{env.codexMock, adapter.ErrBackendUnavailable})
+	var single server.SystemStatusResponse
+	if code := doBearer(http.MethodGet, "/api/system/status?quotas=1&refresh=1", nil, &single); code != 200 ||
+		single.QuotaErrors != nil || single.Quotas["codex"] != nil || single.Quotas["agy"].MinRemainingPct() != 85 {
+		t.Fatalf("optional CLI should be skipped: %+v", single)
+	}
+	env.eng.RegisterAdapter(env.codexMock)
 	var st1 server.SystemStatusResponse
 	if code := doBearer(http.MethodGet, "/api/system/status", nil, &st1); code != http.StatusOK {
 		t.Fatalf("GET /api/system/status: %d", code)
@@ -329,6 +371,31 @@ func TestSystemCatalogAndQuotaCache(t *testing.T) {
 	_ = doBearer(http.MethodGet, "/api/system/status?refresh=1", nil, &stRefreshed)
 	if stRefreshed.Quota.MinRemainingPct() != 42 {
 		t.Fatalf("expected refreshed quota 42%%, got %v", stRefreshed.Quota.MinRemainingPct())
+	}
+
+	// A partial failure must preserve agy while still updating Codex.
+	env.codexMock.SetQuota(&adapter.QuotaSnapshot{Backend: "codex", Groups: []adapter.QuotaGroup{
+		{Buckets: []adapter.QuotaBucket{{Window: "weekly", RemainingPct: 27}}},
+	}})
+	for _, failure := range []error{context.DeadlineExceeded, adapter.ErrBackendUnavailable, nil} {
+		env.eng.RegisterAdapter(unavailableQuota{env.agyMock, failure})
+		var partial server.SystemStatusResponse
+		if code := doBearer(http.MethodGet, "/api/system/status?quotas=1&refresh=1", nil, &partial); code != 200 ||
+			partial.HomeDir != "" || partial.QuotaErrors["agy"] == "" || len(partial.QuotaErrors) != 1 ||
+			partial.Quotas["agy"].MinRemainingPct() != 42 || partial.Quotas["codex"].MinRemainingPct() != 27 {
+			t.Fatalf("partial refresh: %+v", partial)
+		}
+		var cached server.SystemStatusResponse
+		doBearer(http.MethodGet, "/api/system/status", nil, &cached)
+		if cached.QuotaErrors["agy"] == "" || cached.Quota.MinRemainingPct() != 42 {
+			t.Fatalf("lost cached quota: %+v", cached)
+		}
+	}
+	env.eng.RegisterAdapter(env.agyMock)
+	var recovered server.SystemStatusResponse
+	doBearer(http.MethodGet, "/api/system/status?quotas=1&refresh=1", nil, &recovered)
+	if len(recovered.QuotaErrors) != 0 || recovered.Quota.MinRemainingPct() != 42 {
+		t.Fatalf("refresh after recovery: %+v", recovered)
 	}
 
 	// Switch profile set
